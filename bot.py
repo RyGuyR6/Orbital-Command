@@ -20,13 +20,73 @@ def role_named(guild: discord.Guild, name: str):
     return discord.utils.get(guild.roles, name=name)
 
 
+
+# Logical names stay stable for bot commands while presentation names can change.
+CATEGORY_THEME = {
+    "START HERE": "🛰️・MISSION CONTROL",
+    "OEC COMMUNITY": "🌌・THE ORBIT",
+    "OEC R6 TEAM": "🔴・R6 DIVISION",
+    "OEC CS2 TEAM": "🔵・CS2 DIVISION",
+    "OEC CONTENT": "📺・BROADCAST STATION",
+    "OEC STAFF": "🔒・COMMAND DECK",
+}
+CHANNEL_THEME = {
+    "welcome": "👋・welcome",
+    "rules": "📜・rules",
+    "announcements": "📡・announcements",
+    "roles": "🎖️・roles",
+    "general": "💬・general",
+    "clips-and-media": "🎬・clips-and-media",
+    "looking-for-group": "🎮・looking-for-group",
+    "General Voice": "🔊・General Voice",
+    "➕ Join to Create": "➕・Launch a Lobby",
+    "lobby-controls": "🎛️・lobby-controls",
+    "team-updates": "📡・team-updates",
+    "scrim-scheduling": "📅・scrim-scheduling",
+    "match-results": "🏆・match-results",
+    "r6-scrims": "🎯・r6-scrims",
+    "cs2-scrims": "🎯・cs2-scrims",
+    "R6 Team Voice": "🔊・R6 Team Voice",
+    "CS2 Team Voice": "🔊・CS2 Team Voice",
+    "content-drops": "🎬・content-drops",
+    "going-live": "🔴・going-live",
+    "creator-chat": "💬・creator-chat",
+    "Creator Lounge": "🔊・Creator Lounge",
+    "staff-chat": "💬・staff-chat",
+    "mod-logs": "🛡️・mod-logs",
+    "join-leave-logs": "📋・join-leave-logs",
+    "Staff Room": "🔊・Staff Room",
+}
+
+
+def theme_equal(first, second):
+    return first.replace("\ufe0f", "").replace("\ufe0e", "") == second.replace("\ufe0f", "").replace("\ufe0e", "")
+
+
+def category_key(name):
+    return next((key for key, value in CATEGORY_THEME.items() if theme_equal(value, name)), name)
+
+
+def channel_key(name):
+    return next((key for key, value in CHANNEL_THEME.items() if theme_equal(value, name)), name)
+
+
+def themed_channel_name(category, name):
+    return CHANNEL_THEME.get(name, name) if category_key(category.name) != category.name else name
+
+
+def categories_named(categories, name):
+    return [category for category in categories if category_key(category.name) == name]
+
+
 def channel_named(guild: discord.Guild, name: str):
     for category_name, channels in LAYOUT:
         if (name, "text") in channels:
-            category = discord.utils.get(guild.categories, name=category_name)
-            if category is not None:
-                return discord.utils.get(category.text_channels, name=name)
-            return None
+            categories = categories_named(guild.categories, category_name)
+            if len(categories) != 1:
+                return None
+            matches = [ch for ch in categories[0].text_channels if channel_key(ch.name) == name]
+            return matches[0] if len(matches) == 1 else None
     return None
 
 
@@ -140,7 +200,10 @@ async def setup_server(interaction: discord.Interaction):
 
     staff_roles = [r for r in guild.roles if r.name in STAFF_ROLES]
     for category_name, channels in LAYOUT:
-        category = discord.utils.get(guild.categories, name=category_name)
+        matches = categories_named(guild.categories, category_name)
+        if len(matches) > 1:
+            return await interaction.followup.send(f"Resolve duplicate categories for {category_name}.", ephemeral=True)
+        category = matches[0] if matches else None
         if category is None:
             overwrites = {}
             if category_name == "OEC STAFF":
@@ -151,12 +214,12 @@ async def setup_server(interaction: discord.Interaction):
             created_channels.append(category_name)
         for name, kind in channels:
             existing = category.voice_channels if kind == "voice" else category.text_channels
-            if discord.utils.get(existing, name=name):
+            if any(channel_key(ch.name) == name for ch in existing):
                 continue
             if kind == "voice":
-                await guild.create_voice_channel(name, category=category, reason="Orbital Command setup")
+                await guild.create_voice_channel(themed_channel_name(category, name), category=category, reason="Orbital Command setup")
             else:
-                await guild.create_text_channel(name, category=category, reason="Orbital Command setup")
+                await guild.create_text_channel(themed_channel_name(category, name), category=category, reason="Orbital Command setup")
             created_channels.append(name)
 
     await interaction.followup.send(
@@ -305,11 +368,11 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
         inventory_note = f" Used the Discord channel cache. Review skipped channels manually (\x60{error}\x60)."
     layout_names = {name for name, _ in LAYOUT}
     categories = [c for c in channels if isinstance(c, discord.CategoryChannel)]
-    keep = {c.id for c in categories if c.name in layout_names}
-    if len(keep) != len(layout_names) or {c.name for c in categories if c.id in keep} != layout_names:
+    keep = {c.id for c in categories if category_key(c.name) in layout_names}
+    if len(keep) != len(layout_names) or {category_key(c.name) for c in categories if c.id in keep} != layout_names:
         return await interaction.followup.send("Expected exactly one of each new OEC category. Check the layout first.", ephemeral=True)
     # The private team categories are optional until setup_team_channels has run.
-    keep.update(c.id for c in categories if c.name in TEAM_CATEGORIES.values() or c.name == "OEC COMPETITIVE")
+    keep.update(c.id for c in categories if category_key(c.name) in TEAM_CATEGORIES.values() or c.name == "OEC COMPETITIVE")
     archives = [c for c in categories if c.name.startswith("OEC LEGACY ARCHIVE ")]
     archived = {c.id for c in archives}
     candidates = [
@@ -381,7 +444,7 @@ async def setup_team_channels(interaction: discord.Interaction):
         if len(matches) != 1 or matches[0].managed:
             return await interaction.followup.send(f"Expected exactly one {label} Team role.", ephemeral=True)
         role = matches[0]
-        categories = [c for c in guild.categories if c.name == category_name]
+        categories = categories_named(guild.categories, category_name)
         if len(categories) > 1:
             return await interaction.followup.send(f"Resolve duplicate categories named {category_name}.", ephemeral=True)
         destination = categories[0] if categories else None
@@ -401,14 +464,14 @@ async def setup_team_channels(interaction: discord.Interaction):
             (f"{label} Team Voice", discord.VoiceChannel),
         )
         expected = {name for name, _ in specs}
-        if destination and any(ch.name not in expected and not ch.permissions_synced for ch in destination.channels):
+        if destination and any(channel_key(ch.name) not in expected and not ch.permissions_synced for ch in destination.channels):
             return await interaction.followup.send(f"{category_name} has additional channels with custom permissions. Review them before running setup.", ephemeral=True)
         operations = []
         for name, kind in specs:
             candidates = list(destination.channels) if destination else []
             if legacy and name in team_specific:
                 candidates += legacy.channels
-            found = [ch for ch in candidates if ch.name == name]
+            found = [ch for ch in candidates if channel_key(ch.name) == name]
             if len(found) > 1 or (found and not isinstance(found[0], kind)):
                 return await interaction.followup.send(f"Resolve duplicate or mismatched channels named {name} in {category_name}.", ephemeral=True)
             if found and legacy and found[0].category_id == legacy.id:
@@ -432,9 +495,9 @@ async def setup_team_channels(interaction: discord.Interaction):
                     if channel.category_id != destination.id or channel.overwrites != overwrites:
                         await channel.edit(category=destination, overwrites=overwrites, reason="Move OEC team channel into private team category")
                 elif kind is discord.TextChannel:
-                    await guild.create_text_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
+                    await guild.create_text_channel(themed_channel_name(destination, name), category=destination, overwrites=overwrites, reason="OEC private team channel")
                 else:
-                    await guild.create_voice_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
+                    await guild.create_voice_channel(themed_channel_name(destination, name), category=destination, overwrites=overwrites, reason="OEC private team channel")
                 finished.append(f"{category_name}/{name}")
 
         if legacy is not None:
@@ -909,11 +972,11 @@ async def on_voice_state_update(member, before, after):
             trigger = after.channel
             if not isinstance(trigger, discord.VoiceChannel) or trigger.category is None:
                 return
-            if trigger.category.name != LOBBY_CATEGORY or not member.voice or member.voice.channel != trigger:
+            if category_key(trigger.category.name) != LOBBY_CATEGORY or not member.voice or member.voice.channel != trigger:
                 return
             # Retain the category's existing permissions; do not grant extra user access.
             channel = await member.guild.create_voice_channel(
-                name=f"{member.display_name[:80]}'s Lobby",
+                name=(f"🛸・{member.display_name[:80]}'s Pod" if category_key(trigger.category.name) != trigger.category.name else f"{member.display_name[:80]}'s Lobby"),
                 category=trigger.category,
                 reason="OEC temporary voice room",
             )
@@ -1077,7 +1140,7 @@ async def setup_lobbies(interaction: discord.Interaction):
         return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     async with lobby_mutex:
-        categories = [c for c in guild.categories if c.name == LOBBY_CATEGORY]
+        categories = categories_named(guild.categories, LOBBY_CATEGORY)
         if len(categories) != 1:
             return await interaction.followup.send("Expected one OEC COMMUNITY category.", ephemeral=True)
         category = categories[0]
@@ -1085,12 +1148,12 @@ async def setup_lobbies(interaction: discord.Interaction):
         if not me or not all(getattr(me.guild_permissions, p) for p in ("manage_channels", "manage_roles", "move_members")):
             return await interaction.followup.send("Orbital Command needs Manage Channels, Manage Roles and Move Members.", ephemeral=True)
         old = lobby_query("SELECT trigger_id, panel_id FROM lobby_setup WHERE guild=?", (guild.id,))
-        triggers = [c for c in category.channels if c.name == LOBBY_TRIGGER]
-        controls = [c for c in category.channels if c.name == LOBBY_CONTROLS]
+        triggers = [c for c in category.channels if channel_key(c.name) == LOBBY_TRIGGER]
+        controls = [c for c in category.channels if channel_key(c.name) == LOBBY_CONTROLS]
         if len(triggers) > 1 or len(controls) > 1 or (triggers and not isinstance(triggers[0], discord.VoiceChannel)) or (controls and not isinstance(controls[0], discord.TextChannel)):
             return await interaction.followup.send("Resolve duplicate or mismatched lobby channels first.", ephemeral=True)
-        trigger = triggers[0] if triggers else await category.create_voice_channel(LOBBY_TRIGGER, reason="OEC join-to-create setup")
-        control = controls[0] if controls else await category.create_text_channel(LOBBY_CONTROLS, reason="OEC lobby controls setup")
+        trigger = triggers[0] if triggers else await category.create_voice_channel(themed_channel_name(category, LOBBY_TRIGGER), reason="OEC join-to-create setup")
+        control = controls[0] if controls else await category.create_text_channel(themed_channel_name(category, LOBBY_CONTROLS), reason="OEC lobby controls setup")
         lobby_query("INSERT OR REPLACE INTO lobby_setup VALUES (?, ?, ?)", (guild.id, trigger.id, old[0][1] if old else None))
         embed = discord.Embed(title="🎙️ ORBITAL LOBBY CONTROL", description=f"Join {trigger.mention} to launch your own voice lobby. Use the buttons below while inside a lobby you own. Empty rooms are removed automatically.", color=0x00AAFF)
         embed.add_field(name="🔒 Access", value="Lock new joins or unlock your room.", inline=False)
@@ -1111,6 +1174,79 @@ async def setup_lobbies(interaction: discord.Interaction):
         lobby_query("UPDATE lobby_setup SET panel_id=? WHERE guild=?", (message.id, guild.id))
         warning = "" if os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.getenv("OEC_LOBBY_DB") else " Note: mount persistent storage for the lobby registry to survive Railway redeploys."
         await interaction.followup.send(f"Lobby system ready: {trigger.mention} and {control.mention}.{warning}", ephemeral=True)
+
+
+
+@bot.tree.command(name="orbital_theme", description="Preview, apply or reverse the OEC space-themed channel names")
+@app_commands.default_permissions(administrator=True)
+async def orbital_theme(interaction: discord.Interaction, apply: bool = False, themed: bool = True):
+    guild = interaction.guild
+    if guild is None or guild.id != LOBBY_GUILD or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return await interaction.followup.send("Orbital Command needs Manage Channels.", ephemeral=True)
+
+    specs_by_category = dict(LAYOUT)
+    specs_by_category[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
+    for label, category_name in TEAM_CATEGORIES.items():
+        specs_by_category[category_name] = (
+            ("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
+            (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
+        )
+    changes = []
+    missing = []
+    problems = []
+    for category_name, specs in specs_by_category.items():
+        categories = categories_named(guild.categories, category_name)
+        if len(categories) > 1:
+            problems.append(f"Duplicate categories: {category_name}")
+            continue
+        if not categories:
+            missing.append(category_name)
+            continue
+        category = categories[0]
+        target_category = CATEGORY_THEME.get(category_name, category_name) if themed else category_name
+        if not theme_equal(category.name, target_category):
+            changes.append((category, target_category))
+        for name, kind in specs:
+            matches = [ch for ch in category.channels if channel_key(ch.name) == name]
+            cls = discord.VoiceChannel if kind == "voice" else discord.TextChannel
+            if len(matches) > 1 or (matches and not isinstance(matches[0], cls)):
+                problems.append(f"{category.name}: duplicate or mismatched {name}")
+                continue
+            if not matches:
+                missing.append(f"{category_name}/{name}")
+                continue
+            channel = matches[0]
+            target = CHANNEL_THEME.get(name, name) if themed else name
+            if not theme_equal(channel.name, target):
+                changes.append((channel, target))
+    if problems:
+        return await interaction.followup.send("No changes made. Resolve these first:\n" + "\n".join(problems)[:1700], ephemeral=True)
+    if not apply:
+        from io import BytesIO
+        report = "\n".join(f"{channel.name} → {target}" for channel, target in changes) or "No renames required."
+        if missing:
+            report += "\n\nNot found (skipped):\n" + "\n".join(missing)
+        return await interaction.followup.send(
+            f"Preview: {len(changes)} renames; {len(missing)} missing items. No permissions or messages will be changed.",
+            file=discord.File(BytesIO(report.encode("utf-8")), filename="orbital-theme-preview.txt"), ephemeral=True,
+        )
+
+    completed = 0
+    for channel, target in changes:
+        try:
+            await channel.edit(name=target, reason="OEC channel appearance update requested by administrator")
+        except discord.HTTPException as error:
+            return await interaction.followup.send(
+                f"Renamed {completed} of {len(changes)} items before Discord stopped at {channel.name} (code {error.code}). Rerun the command to continue.", ephemeral=True,
+            )
+        completed += 1
+    await interaction.followup.send(
+        f"{'Orbital theme applied' if themed else 'Original names restored'}: {completed} items renamed; {len(missing)} missing items skipped. "
+        "No channels were created or deleted. Permissions and messages were left intact.", ephemeral=True,
+    )
 
 
 @bot.tree.error
