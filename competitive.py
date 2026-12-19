@@ -247,6 +247,84 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             write("UPDATE events SET message_id=?,channel_id=? WHERE id=? AND guild=?", (message.id,channel.id,current["id"],guild_id))
             return True
 
+    def panel_team(interaction):
+        if not in_guild(interaction):
+            return None
+        for team in team_categories:
+            channel=private_channel(interaction.guild,team,"scrim-scheduling")
+            if channel and channel.id==interaction.channel_id and can_view(interaction.user,team):
+                return team
+        return None
+
+    class ScheduleModal(discord.ui.Modal):
+        def __init__(self,team,kind):
+            super().__init__(title=f"{team} | Schedule {kind.title()}",timeout=300)
+            self.team=team
+            self.kind=kind
+            self.opponent=discord.ui.TextInput(label="Opponent",max_length=100,placeholder="Team name")
+            self.start=discord.ui.TextInput(label="Start date & time (Central)",max_length=50,placeholder="YYYY-MM-DD HH:MM")
+            self.notes=discord.ui.TextInput(label="Details / maps / server",style=discord.TextStyle.paragraph,max_length=500,required=False)
+            self.add_item(self.opponent)
+            self.add_item(self.start)
+            self.add_item(self.notes)
+
+        async def on_submit(self,interaction:discord.Interaction):
+            if panel_team(interaction)!=self.team:
+                return await deny(interaction,"This scheduling panel is no longer available to you.")
+            await scrim_schedule.callback(interaction,self.team,str(self.opponent.value),str(self.start.value),self.kind,str(self.notes.value or ""))
+
+        async def on_error(self,interaction:discord.Interaction,error:Exception):
+            log.error("Scheduling form failed",exc_info=(type(error),error,error.__traceback__))
+            if interaction.response.is_done():
+                await interaction.followup.send("Scheduling failed. Check /scrim_list before retrying so you do not create a duplicate.",ephemeral=True)
+            else:
+                await interaction.response.send_message("Scheduling failed. Try /scrim_schedule or ask an administrator.",ephemeral=True)
+
+    class SchedulePanel(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        async def open_form(self,interaction,kind):
+            team=panel_team(interaction)
+            if not team or not await access(interaction,team,manage=True):
+                if not interaction.response.is_done():
+                    await deny(interaction,"Only the team's captains and administrators can schedule events.")
+                return
+            await interaction.response.send_modal(ScheduleModal(team,kind))
+
+        async def show(self,interaction,command):
+            team=panel_team(interaction)
+            if team is None:
+                return await deny(interaction,"This private team panel is not available to you.")
+            await command.callback(interaction,team)
+
+        @discord.ui.button(label="Schedule Scrim",emoji="🎯",style=discord.ButtonStyle.primary,row=0,custom_id="oec:schedule:scrim")
+        async def scrim(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_form(interaction,"scrim")
+
+        @discord.ui.button(label="Schedule Match",emoji="🏆",style=discord.ButtonStyle.primary,row=0,custom_id="oec:schedule:match")
+        async def match(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_form(interaction,"match")
+
+        @discord.ui.button(label="Upcoming Events",emoji="📅",style=discord.ButtonStyle.secondary,row=1,custom_id="oec:schedule:upcoming")
+        async def upcoming(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,scrim_list)
+
+        @discord.ui.button(label="Team Roster",emoji="👥",style=discord.ButtonStyle.secondary,row=1,custom_id="oec:schedule:roster")
+        async def roster(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,team_roster)
+
+        @discord.ui.button(label="Results",emoji="📊",style=discord.ButtonStyle.secondary,row=1,custom_id="oec:schedule:results")
+        async def results(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,match_history)
+
+        async def on_error(self,interaction:discord.Interaction,error:Exception,item:discord.ui.Item):
+            log.error("Scheduling panel failed",exc_info=(type(error),error,error.__traceback__))
+            if interaction.response.is_done():
+                await interaction.followup.send("Scheduling panel failed. Try the corresponding slash command.",ephemeral=True)
+            else:
+                await interaction.response.send_message("Scheduling panel failed. Try the corresponding slash command.",ephemeral=True)
+
     @bot.tree.command(name="post_schedule_help", description="Post the scheduling and attendance guide in the selected team's private channel")
     async def post_schedule_help(interaction: discord.Interaction, team: TEAM):
         if not await access(interaction,team,manage=True):
@@ -262,7 +340,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         )
         embed.add_field(
             name="📅 Schedule a scrim or match",
-            value="Team captains and administrators: use `/scrim_schedule` with your team, opponent, start time, and optional notes. Select scrim or match.\nExample start: `2027-01-15 19:00` (Central Time). Discord displays the event in each player's local time.",
+            value="Team captains and administrators: select **Schedule Scrim** or **Schedule Match** below, then enter opponent, date/time and optional details. Slash command fallback: `/scrim_schedule`.\nExample start: `2027-01-15 19:00` (Central Time). Discord displays the event in each player's local time.",
             inline=False,
         )
         embed.add_field(
@@ -271,8 +349,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             inline=False,
         )
         embed.add_field(
-            name="📡 Team schedule",
-            value="`/scrim_list` — upcoming and recently started events\n`/scrim_details` — event details and attendance\n`/team_roster` — roster and captains",
+            name="📡 Team operations",
+            value="Use **Upcoming Events**, **Team Roster**, or **Results** below. Use `/scrim_details` for event-specific attendance.",
             inline=False,
         )
         embed.add_field(
@@ -282,10 +360,22 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         )
         embed.set_footer(text="Orbital Command • Team Operations • Reminders approximately one hour before eligible events")
         try:
-            await channel.send(embed=embed,allowed_mentions=mentions)
+            existing=None
+            if channel.permissions_for(interaction.guild.me).read_message_history:
+                try:
+                    async for message in channel.history(limit=100):
+                        if message.author.id==bot.user.id and any(item.title==embed.title for item in message.embeds):
+                            existing=message
+                            break
+                except discord.HTTPException:
+                    pass
+            if existing:
+                await existing.edit(embed=embed,view=SchedulePanel(),allowed_mentions=mentions)
+            else:
+                await channel.send(embed=embed,view=SchedulePanel(),allowed_mentions=mentions)
         except discord.HTTPException as error:
             return await interaction.followup.send(f"Could not publish the guide (Discord code {error.code}).",ephemeral=True)
-        await interaction.followup.send(f"{team} scheduling guide posted in {channel.mention}.",ephemeral=True,allowed_mentions=mentions)
+        await interaction.followup.send(f"{team} scheduling panel ready in {channel.mention}.",ephemeral=True,allowed_mentions=mentions)
 
     @bot.tree.command(name="scrim_schedule", description="Schedule an R6 or CS2 scrim or official match")
     @app_commands.describe(start="Central time YYYY-MM-DD HH:MM, or ISO date/time with an explicit UTC offset")
@@ -484,6 +574,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         nonlocal view_registered
         if not view_registered:
             bot.add_view(RSVPView())
+            bot.add_view(SchedulePanel())
             view_registered = True
         if not reminders.is_running():
             reminders.start()
