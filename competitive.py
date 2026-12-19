@@ -136,6 +136,14 @@ def attendance_rows(event_id):
     return read("SELECT member,status FROM attendance WHERE event_id=? ORDER BY status,member", (event_id,))
 
 
+def attendance_groups(roster_ids,rows):
+    groups={"going":[],"maybe":[],"unavailable":[],"awaiting":[]}
+    responses={r["member"]:r["status"] for r in rows if r["status"] in ("going","maybe","unavailable")}
+    for member_id in sorted(set(roster_ids)):
+        groups[responses.get(member_id,"awaiting")].append(member_id)
+    return groups
+
+
 def cancel_event(guild, event_id, reason):
     _, changed = write("UPDATE events SET status='cancelled',cancel_reason=? WHERE guild=? AND id=? AND status='scheduled'", (reason,guild,event_id))
     return changed == 1
@@ -163,6 +171,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
     view_registered = False
     publish_lock = asyncio.Lock()
     roster_lock = asyncio.Lock()
+    attendance_fingerprints = {}
 
     def unique_role(guild, name):
         found = [role for role in guild.roles if role.name == name and not role.managed]
@@ -233,22 +242,91 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 return None
         return channel
 
-    def event_embed(event, reminder=False):
+    def current_attendance(guild,event):
+        role=unique_role(guild,f"{event['team']} Team")
+        if role is None:
+            return None
+        roster_ids=[member.id for member in role.members if not member.bot]
+        return attendance_groups(roster_ids,attendance_rows(event["id"]))
+
+    def add_attendance_fields(embed,groups):
+        if groups is None:
+            embed.add_field(name="Attendance",value="Roster unavailable; ask an administrator to review team roles.",inline=False)
+            return
+        labels={"going":"🟢 Available","maybe":"🟡 Tentative","unavailable":"🔴 Unavailable","awaiting":"⚪ Awaiting response"}
+        for status,members in groups.items():
+            preview=", ".join(f"<@{member_id}>" for member_id in members[:30])
+            if len(members)>30:
+                preview+=f" + {len(members)-30} more"
+            embed.add_field(name=f"{labels[status]} · {len(members)}",value=preview or "None",inline=False)
+
+    def attendance_fingerprint(event,groups,now):
+        return (event["message_id"],event["starts"]<=now,tuple((status,tuple(members)) for status,members in groups.items()))
+
+    def event_embed(event, reminder=False,groups=None):
         embed = discord.Embed(title=f"{'⏰ Upcoming' if reminder else '🛰️ Scheduled'} {event['team']} {event['kind'].title()}",
             description=f"**OEC vs {discord.utils.escape_markdown(event['opponent'])}**", color=colors[event["team"]])
         embed.add_field(name="Start", value=f"<t:{event['starts']}:F>\n<t:{event['starts']}:R>", inline=False)
         if event["notes"]:
             embed.add_field(name="Details", value=event["notes"], inline=False)
-        embed.add_field(name="Attendance", value=(f"Use /scrim_rsvp event_id:{event['id']}." if reminder else f"Use the RSVP buttons or /scrim_rsvp event_id:{event['id']}."), inline=False)
-        embed.set_footer(text=f"Orbital Esports • Event #{event['id']}")
+        if reminder:
+            embed.add_field(name="Attendance",value="Use the buttons on the original event announcement to RSVP.",inline=False)
+        else:
+            add_attendance_fields(embed,groups)
+            if event["status"]=="scheduled":
+                embed.add_field(name="RSVP",value="Attendance is closed; event has started." if event["starts"]<=int(time.time()) else "Select Going, Maybe or Unavailable below. You can change your response until the event starts.",inline=False)
+        embed.set_footer(text=f"Orbital Esports • Event #{event['id']}"+(" • Current roster (cached)" if not reminder else ""))
         return embed
+
+    async def refresh_event_attendance(guild,event_id):
+        async with publish_lock:
+            event=event_by_id(guild_id,event_id)
+            if not event or event["status"]!="scheduled" or not event["message_id"] or not event["channel_id"]:
+                return False
+            channel=private_channel(guild,event["team"],"scrim-scheduling")
+            if not channel or channel.id!=event["channel_id"]:
+                return False
+            groups=current_attendance(guild,event)
+            if groups is None:
+                return False
+            fingerprint=attendance_fingerprint(event,groups,int(time.time()))
+            if attendance_fingerprints.get(event_id)==fingerprint:
+                return True
+            try:
+                message=await channel.fetch_message(event["message_id"])
+                if not bot.user or message.author.id!=bot.user.id or message.channel.id!=channel.id:
+                    return False
+                # Revalidate after the REST fetch and rebuild from current RSVP data.
+                event=event_by_id(guild_id,event_id)
+                if not event or event["status"]!="scheduled" or event["message_id"]!=message.id or private_channel(guild,event["team"],"scrim-scheduling")!=channel:
+                    return False
+                groups=current_attendance(guild,event)
+                if groups is None:
+                    return False
+                fingerprint=attendance_fingerprint(event,groups,int(time.time()))
+                embed=event_embed(event,groups=groups)
+                if not message.embeds or message.embeds[0].to_dict()!=embed.to_dict():
+                    await message.edit(embed=embed,allowed_mentions=mentions)
+                attendance_fingerprints[event_id]=fingerprint
+                return True
+            except discord.HTTPException as error:
+                log.warning("Could not refresh attendance for event %s (Discord code %s)",event_id,error.code)
+                return False
 
     async def handle_rsvp(interaction, event, status):
         if not in_guild(interaction) or not event or not on_roster(interaction.user, event["team"]):
             return await deny(interaction, "Only members of the scheduled team can RSVP.")
+        await interaction.response.defer(ephemeral=True)
         if not save_rsvp(guild_id, event["id"], interaction.user.id, status, int(time.time())):
-            return await deny(interaction, "RSVPs are closed for this event.")
-        await interaction.response.send_message(f"Event #{event['id']} attendance updated to **{status}**.", ephemeral=True)
+            return await interaction.followup.send("RSVPs are closed for this event.",ephemeral=True)
+        try:
+            updated=await refresh_event_attendance(interaction.guild,event["id"])
+        except Exception:
+            log.exception("RSVP saved but attendance refresh failed for event %s",event["id"])
+            updated=False
+        label={"going":"Available","maybe":"Tentative","unavailable":"Unavailable"}[status]
+        await interaction.followup.send(f"Event #{event['id']} attendance updated to **{label}**."+
+            ("" if updated else " Your response was saved; the event embed could not be refreshed yet."),ephemeral=True,allowed_mentions=mentions)
 
     class RSVPView(discord.ui.View):
         def __init__(self):
@@ -280,8 +358,14 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 return False
             if private_channel(channel.guild,current["team"],"scrim-scheduling") != channel:
                 return False
-            message = await channel.send(embed=event_embed(current), view=RSVPView(), allowed_mentions=mentions)
+            groups=current_attendance(channel.guild,current)
+            if groups is None:
+                return False
+            message = await channel.send(embed=event_embed(current,groups=groups), view=RSVPView(), allowed_mentions=mentions)
             write("UPDATE events SET message_id=?,channel_id=? WHERE id=? AND guild=?", (message.id,channel.id,current["id"],guild_id))
+            stored=event_by_id(guild_id,current["id"])
+            if stored:
+                attendance_fingerprints[current["id"]]=attendance_fingerprint(stored,groups,int(time.time()))
             return True
 
     def panel_team(interaction):
@@ -666,24 +750,9 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         event = event_by_id(guild_id,event_id)
         if not event or not can_view(interaction.user,event["team"]):
             return await deny(interaction,"Event not available to you.")
-        role = unique_role(interaction.guild,f"{event['team']} Team")
-        roster = {member.id:member for member in role.members if not member.bot} if role else {}
-        groups = {"going":[], "maybe":[], "unavailable":[]}
-        for row in attendance_rows(event_id):
-            if row["member"] in roster:
-                groups[row["status"]].append(f"<@{row['member']}>")
-        embed = event_embed(event)
-        embed.title = f"{event['team']} event #{event_id} — {event['status']}"
-        embed.clear_fields()
-        embed.add_field(name="Start",value=f"<t:{event['starts']}:F>",inline=False)
-        if event["notes"]:
-            embed.add_field(name="Details",value=event["notes"],inline=False)
-        for status, members in groups.items():
-            preview = ", ".join(members[:30])
-            if len(members)>30:
-                preview += f" and {len(members)-30} more"
-            embed.add_field(name=f"{status.title()} ({len(members)})",value=preview or "None",inline=False)
-        embed.add_field(name="No RSVP",value=str(max(0,len(roster)-sum(map(len,groups.values())))) + " (cached roster)",inline=False)
+        groups=current_attendance(interaction.guild,event)
+        embed=event_embed(event,groups=groups)
+        embed.title=f"{event['team']} event #{event_id} — {event['status']}"
         if event["status"]=="scheduled" and can_manage(interaction.user,event["team"]):
             await interaction.response.send_message(embed=embed,view=EventActions(event["team"],interaction.user.id,event),ephemeral=True,allowed_mentions=mentions)
         else:
@@ -1035,6 +1104,33 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @tasks.loop(minutes=5)
+    async def attendance_refresh():
+        guild=bot.get_guild(guild_id)
+        if not guild or guild.unavailable or not bot.is_ready():
+            return
+        try:
+            now=int(time.time())
+            rows=read("SELECT * FROM events WHERE guild=? AND status='scheduled' AND message_id IS NOT NULL AND starts>=? ORDER BY starts",
+                      (guild_id,now-86400))
+            active={r["id"] for r in rows}
+            for old_id in list(attendance_fingerprints):
+                if old_id not in active:
+                    attendance_fingerprints.pop(old_id,None)
+            # No Discord reads/writes for unchanged rosters or responses.
+            # Bound REST edits per pass; unchanged messages do not consume the budget.
+            attempts=0
+            for event in rows:
+                groups=current_attendance(guild,event)
+                if groups is None or attendance_fingerprints.get(event["id"])==attendance_fingerprint(event,groups,now):
+                    continue
+                await refresh_event_attendance(guild,event["id"])
+                attempts+=1
+                if attempts>=20:
+                    break
+        except Exception:
+            log.exception("Competitive attendance refresh failed")
+
+    @tasks.loop(minutes=5)
     async def reminders():
         guild = bot.get_guild(guild_id)
         if not guild or guild.unavailable or not bot.is_ready():
@@ -1063,6 +1159,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             view_registered = True
         if not reminders.is_running():
             reminders.start()
+        if not attendance_refresh.is_running():
+            attendance_refresh.start()
 
     from scoreboards import register_scoreboards
     register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories)
