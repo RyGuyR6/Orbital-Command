@@ -1172,6 +1172,259 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         else:
             await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
+
+    # Division expansion is deliberately separate from the legacy migration command:
+    # never overwrite permissions, recreate existing channels, or delete history.
+    division_lock=asyncio.Lock()
+    division_specs=(
+        ("team-updates","📡・team-updates",0,"Team Updates","Official captain and management announcements. Check for roster changes, practice priorities, availability requirements and important team notices."),
+        ("team-roster","📋・team-roster",0,"Team Roster","View the live competitive roster, captains, coaches, players and substitutes. Administrators can add, remove or change roster positions from the button menu. Contact a captain about corrections."),
+        ("scrim-scheduling","📅・team-schedule",0,"Scheduling","Captains and administrators: use Schedule Scrim or Schedule Match to publish an event. Enter the opponent, Central date/time and optional details. Players: RSVP Going, Maybe or Unavailable on the event post; responses can change until start. Use Upcoming Events for attendance and cancellation controls."),
+        ("scrim-central","🎯・scrim-central",0,"Scrim Central","Coordinate practice opponents, availability, maps and server details. Once an opponent and time are confirmed, publish the official event in team-schedule. Keep scheduling discussion here and RSVPs on the event itself."),
+        ("strategy-room","🧠・strategy-room",0,"Strategy Room","Share map plans, defaults, setups, utility, operator/role assignments, counters and practice objectives. Use threads for individual maps or tactics; keep opponent scouting and playbooks private."),
+        ("vod-review","🎥・vod-review",0,"VOD Review","Post gameplay recordings or clips with match/map and timestamps. Explain the decision or mistake you want reviewed. Coaches and teammates: provide actionable, respectful feedback; keep clips and scrim recordings within the team."),
+        ("match-results","🏆・match-results",0,"Results","Upload a clear game-end scoreboard screenshot for each map or match, with opponent, map, date and outcome. Captains can record or link a verified result using the button below. AI scoreboard transcription requires separate owner approval and configuration; do not assume screenshots automatically become official records."),
+        ("team-chat","💬・team-chat",0,"Team Chat","Everyday private team conversation, questions, coordination and check-ins. Use strategy-room for tactics, scrim-central for opponent coordination and team-schedule for official events."),
+        ("Team Comms","🎙️・Team Comms",2,"Team Comms","Official scrim and match voice communications. Join before the scheduled start, follow the captain's calls, keep comms clear during rounds and avoid interruptions. Use voice chat for relevant lobby links or match details."),
+        ("Practice Room","🎯・Practice Room",2,"Practice Room","Training, drills, warm-ups and team walk-throughs. Use this room for coaching, reviewing strategies and casual team practice without interrupting official match comms."),
+    )
+    new_division_keys={"team-roster","strategy-room","vod-review","Practice Room"}
+
+    def division_key(name):
+        # Independent aliases also work during a rolling deployment.
+        normalized=name.replace("\ufe0f","").replace("\ufe0e","").casefold()
+        tail=normalized.split("・",1)[-1]
+        if tail in ("r6-scrims","cs2-scrims","scrim-central"):
+            return "scrim-central"
+        if tail in ("r6 team voice","cs2 team voice","team comms"):
+            return "Team Comms"
+        if tail in ("scrim-scheduling","team-operations","team-schedule"):
+            return "scrim-scheduling"
+        if tail=="practice room":
+            return "Practice Room"
+        return channel_key(name)
+
+    def division_panel_team(interaction,logical):
+        if not in_guild(interaction):
+            return None
+        for team in team_categories:
+            channel=private_channel(interaction.guild,team,logical)
+            if channel and channel.id==interaction.channel_id and can_view(interaction.user,team):
+                return team
+        return None
+
+    class DivisionRosterView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="View Team Roster",emoji="📋",style=discord.ButtonStyle.primary,custom_id="oec:division:roster")
+        async def roster(self,interaction:discord.Interaction,button:discord.ui.Button):
+            team=division_panel_team(interaction,"team-roster")
+            if not team:
+                return await deny(interaction,"Only authorized members can use this team roster panel.")
+            await team_roster.callback(interaction,team)
+
+    class DivisionResultsView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="Results & Record Match",emoji="🏆",style=discord.ButtonStyle.primary,custom_id="oec:division:results")
+        async def results(self,interaction:discord.Interaction,button:discord.ui.Button):
+            team=division_panel_team(interaction,"match-results")
+            if not team:
+                return await deny(interaction,"Only authorized members can use this team results panel.")
+            await match_history.callback(interaction,team)
+
+    def division_guide(team,logical,heading,body,channels):
+        # Keep the legacy scheduling and scoreboard guide titles for upsert.
+        title=(f"🛰️ ORBITAL ESPORTS | {team} Scheduling" if logical=="scrim-scheduling" else
+               f"📸 ORBITAL ESPORTS | {team} Results" if logical=="match-results" else
+               f"🛰️ {team} DIVISION | {heading}")
+        embed=discord.Embed(title=title,description=body,color=colors[team])
+        if logical=="scrim-scheduling":
+            embed.add_field(name="Mission controls",value="Schedule Scrim • Schedule Match • Upcoming Events • Team Roster • Results. Start example: `2027-01-15 19:00` Central. Events display in your local time.",inline=False)
+        elif logical=="match-results":
+            embed.add_field(name="Scoreboard submission",value="Post one PNG/JPEG/WebP screenshot with the full scoreboard visible. Crop unrelated private information. A captain must verify the result before it is official.",inline=False)
+        if logical in ("team-chat","team-updates","scrim-central","strategy-room","vod-review","Team Comms","Practice Room"):
+            links=" · ".join(channels[k].mention for k in ("scrim-scheduling","team-roster","match-results"))
+            embed.add_field(name="Team operations",value=links,inline=False)
+        embed.set_footer(text=f"Orbital Command • Division guide • {team}/{logical}")
+        return embed
+
+    async def upsert_division_guide(guild,team,logical,channel,embed):
+        view=SchedulePanel() if logical=="scrim-scheduling" else DivisionRosterView() if logical=="team-roster" else DivisionResultsView() if logical=="match-results" else None
+        rows=read("SELECT message FROM division_guides WHERE guild=? AND channel=?",(guild.id,channel.id))
+        existing=None
+        if rows:
+            try:
+                candidate=await channel.fetch_message(rows[0]["message"])
+                if candidate.author.id==bot.user.id and any(e.title==embed.title for e in candidate.embeds):
+                    existing=candidate
+            except discord.NotFound:
+                pass
+        if existing is None:
+            async for candidate in channel.history(limit=200):
+                if candidate.author.id==bot.user.id and any(e.title==embed.title for e in candidate.embeds):
+                    existing=candidate
+                    break
+        if existing:
+            if view is not None:
+                message=await existing.edit(embed=embed,view=view,allowed_mentions=mentions)
+            else:
+                message=await existing.edit(embed=embed,allowed_mentions=mentions)
+        else:
+            message=await channel.send(embed=embed,view=view,allowed_mentions=mentions)
+        write("INSERT OR REPLACE INTO division_guides VALUES(?,?,?)",(guild.id,channel.id,message.id))
+        try:
+            if not message.pinned:
+                await message.pin(reason="OEC channel purpose guide")
+        except discord.HTTPException:
+            return False
+        return True
+
+    @bot.tree.command(name="setup_division_layout",description="Preview or apply mirrored competitive channels and pinned purpose guides")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_division_layout(interaction:discord.Interaction,apply:bool=False):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can set up team divisions.")
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        if not guild.me or not guild.me.guild_permissions.manage_channels or not guild.me.guild_permissions.manage_roles:
+            return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles. Nothing changed.",ephemeral=True)
+        async with division_lock:
+            progress=[]
+            try:
+                from final_permissions_audit import parse_channels,effective_permissions,BITS,ADMIN
+                raw=await guild._state.http.get_all_guild_channels(guild.id)
+                inventory=parse_channels(raw)
+                roles=await guild.fetch_roles()
+                members=[m async for m in guild.fetch_members(limit=None)]
+                if guild.member_count is None or guild.member_count!=len(members) or len({m.id for m in members})!=len(members):
+                    raise ValueError("Incomplete live member inventory")
+                role_bits={r.id:r.permissions.value for r in roles}
+                if guild.id not in role_bits or bot.user.id not in {m.id for m in members}:
+                    raise ValueError("Incomplete role or bot inventory")
+                # Verify raw overwrites for all planned objects before any mutations.
+                def verify(record,role,kind):
+                    ow=record["overwrites"]
+                    if ow is None:
+                        raise ValueError("Missing channel permission overwrites")
+                    def base(ids,member_id=None):
+                        return effective_permissions(guild.id,role_bits,ids,ow,member_id,guild.owner_id)
+                    view=BITS["view_channel"]
+                    if base({guild.id})&view or not base({role.id})&view:
+                        raise ValueError(f"Privacy check failed: {record['name']}")
+                    for other in roles:
+                        if other.id in (role.id,guild.id) or other.permissions.administrator or other.is_bot_managed():
+                            continue
+                        if base({other.id})&view:
+                            raise ValueError(f"Unrelated role can view {record['name']}")
+                    for m in members:
+                        ids={r.id for r in m.roles}
+                        if not ids<=role_bits.keys():
+                            raise ValueError("Role inventory changed")
+                        if role.id not in ids and not m.bot and m.id!=guild.owner_id and not any(role_bits[r]&ADMIN for r in ids) and base(ids,m.id)&view:
+                            raise ValueError(f"Unrelated member can view {record['name']}")
+                    me=next(m for m in members if m.id==bot.user.id)
+                    bot_perms=base({r.id for r in me.roles},me.id)
+                    required=view if kind==4 else view|BITS["send_messages"]|BITS["embed_links"]|BITS["read_message_history"]
+                    if bot_perms&required!=required:
+                        raise ValueError(f"Bot cannot post/read guides in {record['name']}")
+                    if kind==2 and not base({role.id})&BITS["connect"]:
+                        raise ValueError(f"Team cannot connect to {record['name']}")
+
+                plans=[]
+                for team,category_name in team_categories.items():
+                    matching=[r for r in roles if r.name==f"{team} Team"]
+                    categories=[r for r in inventory.values() if r["type"]==4 and category_key(r["name"])==category_name]
+                    if len(matching)!=1 or matching[0].managed or len(categories)!=1:
+                        raise ValueError(f"{team}: expected one team role and one category")
+                    role,cat=matching[0],categories[0]
+                    verify(cat,role,4)
+                    category=await guild.fetch_channel(cat["id"])
+                    if not isinstance(category,discord.CategoryChannel):
+                        raise ValueError("Category changed")
+                    entries=[]
+                    for logical,name,kind,heading,body in division_specs:
+                        found=[r for r in inventory.values() if r["parent"]==category.id and division_key(r["name"])==logical]
+                        if len(found)>1 or (found and found[0]["type"]!=kind):
+                            raise ValueError(f"{team}: duplicate or mismatched {logical}")
+                        if not found and logical not in new_division_keys:
+                            raise ValueError(f"{team}: required existing {logical} is missing; will not recreate it")
+                        channel=None
+                        if found:
+                            verify(found[0],role,kind)
+                            channel=await guild.fetch_channel(found[0]["id"])
+                            cls=discord.TextChannel if kind==0 else discord.VoiceChannel
+                            if not isinstance(channel,cls) or channel.category_id!=category.id or division_key(channel.name)!=logical:
+                                raise ValueError("Channel changed during verification")
+                        entries.append((logical,name,kind,heading,body,channel))
+                    plans.append((team,role,category,entries))
+                if not apply:
+                    report=[]
+                    for team,role,category,entries in plans:
+                        report.append(f"**{team} Division**")
+                        for logical,name,kind,heading,body,ch in entries:
+                            action="Create" if not ch else "Keep" if ch.name.replace("\ufe0f","")==name.replace("\ufe0f","") else "Rename (same ID)"
+                            report.append(f"{action}: {name}")
+                    return await interaction.followup.send("Preview — no changes made. Existing channel permissions and messages will be preserved. Guides will be posted and pinned where permitted.\n"+"\n".join(report),ephemeral=True,allowed_mentions=mentions)
+                write("""CREATE TABLE IF NOT EXISTS division_guides(guild INTEGER NOT NULL,channel INTEGER NOT NULL,message INTEGER NOT NULL,PRIMARY KEY(guild,channel))""")
+                for team,role,category,entries in plans:
+                    mapped={}
+                    for logical,name,kind,heading,body,channel in entries:
+                        if channel is None:
+                            overwrites={guild.default_role:discord.PermissionOverwrite(view_channel=False,connect=False),
+                                role:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,connect=True,speak=True,attach_files=True,embed_links=True),
+                                guild.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,embed_links=True,manage_channels=True,manage_roles=True)}
+                            create=guild.create_text_channel if kind==0 else guild.create_voice_channel
+                            channel=await create(name,category=category,overwrites=overwrites,reason="OEC mirrored competitive division")
+                            progress.append(f"{team}: created {name}")
+                        elif channel.name.replace("\ufe0f","")!=name.replace("\ufe0f",""):
+                            channel=await channel.edit(name=name,reason="OEC competitive division channel rename")
+                            progress.append(f"{team}: renamed {name}")
+                        mapped[logical]=channel
+                    # Re-read raw inventory to verify identities, type, privacy and calculate
+                    # the requested ordering without moving channels between categories.
+                    current_raw=await guild._state.http.get_all_guild_channels(guild.id)
+                    current=parse_channels(current_raw)
+                    by_id={int(r["id"]):r for r in current_raw}
+                    payload=[]
+                    for kind in (0,2):
+                        ordered=[mapped[k] for k,_,t,_,_ in division_specs if t==kind]
+                        positions=sorted(int(by_id[ch.id]["position"]) for ch in ordered)
+                        if len(set(positions))!=len(positions):
+                            positions=list(range(positions[0],positions[0]+len(ordered)))
+                        for ch,position in zip(ordered,positions):
+                            rec=current[ch.id]
+                            if rec["parent"]!=category.id or rec["type"]!=kind:
+                                raise ValueError("Channel moved during setup")
+                            verify(rec,role,kind)
+                            payload.append({"id":ch.id,"position":position})
+                    await guild._state.http.bulk_channel_update(guild.id,payload,reason="OEC matched division channel order")
+                    for logical,name,kind,heading,body,_ in entries:
+                        ch=mapped[logical]
+                        fresh=await guild.fetch_channel(ch.id)
+                        if fresh.category_id!=category.id or division_key(fresh.name)!=logical:
+                            raise ValueError("Channel changed before guide publication")
+                        # The raw verification above and this current permission check protect
+                        # against sending guides into an unintended channel.
+                        if fresh.permissions_for(guild.default_role).view_channel or not fresh.permissions_for(role).view_channel:
+                            raise ValueError("Channel privacy changed before guide publication")
+                        embed=division_guide(team,logical,heading,body,mapped)
+                        pinned=await upsert_division_guide(guild,team,logical,fresh,embed)
+                        progress.append(f"{team}: guide {name}"+("" if pinned else " (pin unavailable)"))
+                    # Verify display order; Discord may normalize position ties.
+                    latest=await guild._state.http.get_all_guild_channels(guild.id)
+                    for kind in (0,2):
+                        expected=[mapped[k].id for k,_,t,_,_ in division_specs if t==kind]
+                        actual=[int(r["id"]) for r in sorted((r for r in latest if int(r["id"]) in expected),key=lambda r:(r["position"],int(r["id"])))]
+                        if actual!=expected:
+                            progress.append(f"{team}: Discord returned a different display order; review visually.")
+                await interaction.followup.send("Division layout applied. Existing channel IDs, messages and overwrites retained.\n"+"\n".join(progress)[:1500],ephemeral=True,allowed_mentions=mentions)
+            except (ValueError,KeyError,TypeError,AttributeError,sqlite3.Error,discord.HTTPException,discord.InvalidData) as error:
+                log.exception("Division layout stopped")
+                await interaction.followup.send(f"Setup stopped: {str(error)[:300]}. "+("No changes made." if not progress else "Some steps completed; rerun preview before trying again. No channels were deleted.")+"\n"+"\n".join(progress)[:1100],ephemeral=True,allowed_mentions=mentions)
+
     @tasks.loop(minutes=5)
     async def attendance_refresh():
         guild=bot.get_guild(guild_id)
@@ -1225,6 +1478,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         if not view_registered:
             bot.add_view(RSVPView())
             bot.add_view(SchedulePanel())
+            bot.add_view(DivisionRosterView())
+            bot.add_view(DivisionResultsView())
             view_registered = True
         if not reminders.is_running():
             reminders.start()
