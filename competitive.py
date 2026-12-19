@@ -577,7 +577,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             if not role or not safe_team_role(guild,role):
                 return await interaction.followup.send("Team role is privileged or not assignable. Review role permissions and hierarchy first.",ephemeral=True)
             if role in target.roles:
-                return await interaction.followup.send("Already on this roster. Use /team_roster_set to change position.",ephemeral=True)
+                return await interaction.followup.send("Already on this roster. Open Team Roster → Change Position.",ephemeral=True)
             try:
                 await target.add_roles(role,reason=f"OEC {team} roster addition by {interaction.user.id}")
             except discord.HTTPException:
@@ -597,7 +597,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             except discord.HTTPException:
                 return await interaction.followup.send("Could not verify the member. No changes made.",ephemeral=True)
             if not on_roster(target,team):
-                return await interaction.followup.send("Member does not have this team role. Use /team_roster_add first.",ephemeral=True)
+                return await interaction.followup.send("Member does not have this team role. Open Team Roster → Add Member first.",ephemeral=True)
             previous=effective_position(target,team)
             set_roster_position(guild_id,team,target.id,position,interaction.user.id,int(time.time()),f"changed from {previous}")
         await interaction.followup.send(f"<@{member.id}>: {team} **{previous.title()} → {position.title()}**. Captain authority applies only to this team in Orbital Command.",ephemeral=True,allowed_mentions=mentions)
@@ -654,6 +654,141 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             for team in team_categories:
                 clear_roster_position(guild_id,team,member.id,0,int(time.time()),"member left server")
 
+    async def roster_button_access(interaction,team,owner):
+        if not in_guild(interaction) or interaction.user.id!=owner:
+            return await deny(interaction,"This private roster menu belongs to another administrator.")
+        return await roster_admin(interaction,team)
+
+    class RemoveRosterModal(discord.ui.Modal):
+        def __init__(self,menu,member):
+            name=str(getattr(member,"display_name",member.name))
+            super().__init__(title=f"{menu.team} | Remove {name}"[:45],timeout=300)
+            self.menu=menu
+            self.member=member
+            self.reason=discord.ui.TextInput(label="Reason for removal",style=discord.TextStyle.paragraph,max_length=300,
+                placeholder="This removes the selected team's Discord role.")
+            self.add_item(self.reason)
+
+        async def on_submit(self,interaction:discord.Interaction):
+            if not await roster_button_access(interaction,self.menu.team,self.menu.owner):
+                return
+            if self.menu.committed:
+                return await deny(interaction,"This roster action was already submitted. Open Team Roster to start another.")
+            if not self.reason.value.strip():
+                return await deny(interaction,"Provide a removal reason. No changes made.")
+            self.menu.committed=True
+            await team_roster_remove.callback(interaction,self.menu.team,self.member,self.reason.value)
+
+    class RosterActionView(discord.ui.View):
+        def __init__(self,team,owner,action):
+            super().__init__(timeout=300)
+            self.team=team
+            self.owner=owner
+            self.action=action
+            self.member=None
+            self.position=None
+            self.committed=False
+            if action=="remove":
+                self.remove_item(self.pick_position)
+                self.confirm.label="Confirm removal"
+                self.confirm.style=discord.ButtonStyle.danger
+            else:
+                self.confirm.label="Confirm addition" if action=="add" else "Confirm change"
+
+        async def interaction_check(self,interaction):
+            if not await roster_button_access(interaction,self.team,self.owner):
+                return False
+            if self.committed:
+                return await deny(interaction,"This roster action was already submitted. Open Team Roster to start another.")
+            return True
+
+        def summary(self):
+            action={"add":"Add member","set":"Change position","remove":"Remove member"}[self.action]
+            member=f"<@{self.member.id}>" if self.member else "Not selected"
+            details=f"**{self.team} | {action}**\nMember: {member}"
+            if self.action!="remove":
+                details+=f"\nPosition: {self.position.title() if self.position else 'Not selected'}"
+            else:
+                details+="\nOnly this team's Discord role is removed. Other roles and match history stay intact."
+            if self.action=="add":
+                details+="\nThe selected team's Discord role will be assigned."
+            if self.position=="captain":
+                details+="\nCaptain can manage this team's scheduling and results."
+            self.confirm.disabled=self.member is None or (self.action!="remove" and self.position is None)
+            return details
+
+        @discord.ui.select(cls=discord.ui.UserSelect,placeholder="Select a server member",min_values=1,max_values=1,row=0)
+        async def pick_member(self,interaction:discord.Interaction,select:discord.ui.UserSelect):
+            chosen=select.values[0]
+            if chosen.bot:
+                return await deny(interaction,"Bots cannot be selected for competitive rosters.")
+            self.member=chosen
+            await interaction.response.edit_message(content=self.summary(),view=self,allowed_mentions=mentions)
+
+        @discord.ui.select(placeholder="Select roster position",min_values=1,max_values=1,row=1,options=[
+            discord.SelectOption(label="Player",value="player",emoji="🎮"),
+            discord.SelectOption(label="Captain",value="captain",emoji="⭐"),
+            discord.SelectOption(label="Coach",value="coach",emoji="🎧"),
+            discord.SelectOption(label="Substitute",value="substitute",emoji="🔄")])
+        async def pick_position(self,interaction:discord.Interaction,select:discord.ui.Select):
+            self.position=select.values[0]
+            for option in select.options:
+                option.default=option.value==self.position
+            await interaction.response.edit_message(content=self.summary(),view=self,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Confirm",style=discord.ButtonStyle.success,disabled=True,row=2)
+        async def confirm(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if not await roster_button_access(interaction,self.team,self.owner):
+                return
+            if self.committed or self.member is None or (self.action!="remove" and self.position not in POSITIONS):
+                return await deny(interaction,"Choose a member and required position, or start a new roster action.")
+            if self.action=="remove":
+                return await interaction.response.send_modal(RemoveRosterModal(self,self.member))
+            self.committed=True
+            if self.action=="add":
+                await team_roster_add.callback(interaction,self.team,self.member,self.position)
+            else:
+                await team_roster_set.callback(interaction,self.team,self.member,self.position)
+
+        @discord.ui.button(label="Cancel",style=discord.ButtonStyle.secondary,row=2)
+        async def cancel(self,interaction:discord.Interaction,button:discord.ui.Button):
+            self.committed=True
+            await interaction.response.edit_message(content="Roster action cancelled. No changes made.",view=None)
+            self.stop()
+
+    class RosterManagementView(discord.ui.View):
+        def __init__(self,team,owner):
+            super().__init__(timeout=600)
+            self.team=team
+            self.owner=owner
+
+        async def interaction_check(self,interaction):
+            return await roster_button_access(interaction,self.team,self.owner)
+
+        async def open_action(self,interaction,action):
+            menu=RosterActionView(self.team,self.owner,action)
+            await interaction.response.send_message(menu.summary(),view=menu,ephemeral=True,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Add Member",emoji="➕",style=discord.ButtonStyle.success,row=0)
+        async def add_member(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_action(interaction,"add")
+
+        @discord.ui.button(label="Change Position",emoji="⭐",style=discord.ButtonStyle.primary,row=0)
+        async def change_position(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_action(interaction,"set")
+
+        @discord.ui.button(label="Remove Member",emoji="➖",style=discord.ButtonStyle.danger,row=1)
+        async def remove_member(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_action(interaction,"remove")
+
+        @discord.ui.button(label="Roster History",emoji="📋",style=discord.ButtonStyle.secondary,row=1)
+        async def history(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await team_roster_history.callback(interaction,self.team)
+
+        @discord.ui.button(label="Refresh Roster",emoji="🔄",style=discord.ButtonStyle.secondary,row=2)
+        async def refresh(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await team_roster.callback(interaction,self.team)
+
     @bot.tree.command(name="team_roster", description="View current members and positions of the selected roster")
     async def team_roster(interaction: discord.Interaction, team: TEAM):
         if not await access(interaction,team):
@@ -671,7 +806,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 preview+=f" and {len(people)-30} more"
             embed.add_field(name=f"{labels[position]} · {len(people)}",value=preview or "None assigned",inline=False)
         embed.set_footer(text="Positions are team-specific • Captains can manage scheduling and recorded results")
-        await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+        if interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(embed=embed,view=RosterManagementView(team,interaction.user.id),ephemeral=True,allowed_mentions=mentions)
+        else:
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @bot.tree.command(name="match_result", description="Record a team match result and optionally complete a linked event")
     async def match_result(interaction: discord.Interaction, team: TEAM, opponent: str,
