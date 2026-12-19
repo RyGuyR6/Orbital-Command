@@ -218,8 +218,13 @@ def register_monitoring(bot,guild_id,staff_names,category_key,channel_key,raw_in
         if not channel:
             return False
         actor=getattr(entry,"user_id",None)
-        target=getattr(entry,"target",None)
-        target_id=getattr(target,"id",None)
+        # Some Discord audit entries omit target_id; discord.py may raise while resolving target.
+        # Preserve the entry itself and its raw ID (if available), so backfill can advance.
+        try:
+            target=getattr(entry,"target",None)
+        except (TypeError,AttributeError,ValueError,KeyError):
+            target=None
+        target_id=getattr(target,"id",None) or getattr(entry,"_target_id",None)
         target_label=getattr(target,"name",None)
         embed=discord.Embed(title="🛡️ "+entry.action.name.replace("_"," ").title(),color=0x4389EA,timestamp=entry.created_at)
         embed.add_field(name="Actor",value=f"<@{actor}> · {actor}" if actor else "Unavailable",inline=False)
@@ -234,7 +239,7 @@ def register_monitoring(bot,guild_id,staff_names,category_key,channel_key,raw_in
                 fields=[str(key) for key,value in entry.after]
                 if fields:
                     embed.add_field(name="Changed fields",value=", ".join(fields)[:800],inline=False)
-            except (TypeError,AttributeError):
+            except (TypeError,AttributeError,ValueError,KeyError):
                 pass
         embed.set_footer(text=f"Discord audit entry · {entry.id}")
         if not private_channel(channel):
