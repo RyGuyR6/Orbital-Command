@@ -4,9 +4,12 @@ import logging
 import os
 import time
 from collections import Counter
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 
 import tickets
 import competitive
@@ -17,6 +20,64 @@ log=logging.getLogger("orbital-command.staff-dashboard")
 TITLE="🛰️ ORBITAL COMMAND | Staff Dashboard"
 CHANNEL="staff-dashboard"
 THEMED_CHANNEL="🎛️・staff-dashboard"
+CENTRAL=ZoneInfo("America/Chicago")
+BRIEF_TITLE="🛰️ ORBITAL COMMAND | Weekly Staff Briefing"
+
+
+def weekly_anchor(now):
+    """Most recent Monday 10 AM Central, respecting daylight saving time."""
+    local=datetime.fromtimestamp(now,CENTRAL)
+    monday=(local-timedelta(days=local.weekday())).replace(hour=10,minute=0,second=0,microsecond=0)
+    if local<monday:
+        monday-=timedelta(days=7)
+    return int(monday.timestamp())
+
+
+def shift_week(anchor,weeks):
+    return int((datetime.fromtimestamp(anchor,CENTRAL)+timedelta(weeks=weeks)).timestamp())
+
+
+def briefing_state(guild,now):
+    tickets.write("""CREATE TABLE IF NOT EXISTS staff_weekly_briefing (
+        guild INTEGER PRIMARY KEY,next_due INTEGER NOT NULL,last_posted INTEGER,last_message INTEGER)""")
+    tickets.write("INSERT OR IGNORE INTO staff_weekly_briefing(guild,next_due) VALUES(?,?)",
+                  (guild,shift_week(weekly_anchor(now),1)))
+    return tickets.read("SELECT * FROM staff_weekly_briefing WHERE guild=?",(guild,))[0]
+
+
+def mark_briefing(guild,anchor,message):
+    tickets.write("UPDATE staff_weekly_briefing SET next_due=?,last_posted=?,last_message=? WHERE guild=? AND next_due<=?",
+                  (shift_week(anchor,1),anchor,message,guild,anchor))
+
+
+def weekly_summary(guild,start,end,upcoming_from,upcoming_to):
+    tr=tickets.read
+    cr=competitive.read
+    support_new=tr("SELECT COUNT(*) FROM tickets WHERE guild=? AND kind='support' AND created>=? AND created<? AND status NOT IN ('creating','failed')",(guild,start,end))[0][0]
+    support_closed=tr("SELECT COUNT(*) FROM tickets WHERE guild=? AND kind='support' AND status='closed' AND reviewed>=? AND reviewed<?",(guild,start,end))[0][0]
+    applications=tr("SELECT kind,COUNT(*) AS n FROM tickets WHERE guild=? AND kind IN ('r6','cs2') AND created>=? AND created<? AND status NOT IN ('creating','failed') GROUP BY kind",(guild,start,end))
+    decisions=tr("SELECT kind,status,COUNT(*) AS n FROM tickets WHERE guild=? AND kind IN ('r6','cs2') AND status IN ('accepted','declined') AND reviewed>=? AND reviewed<? GROUP BY kind,status",(guild,start,end))
+    open_rows=tr("SELECT kind,COUNT(*) AS n FROM tickets WHERE guild=? AND status='open' GROUP BY kind",(guild,))
+    tryouts_created=tr("SELECT t.kind,COUNT(*) AS n FROM tryouts a JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket WHERE a.guild=? AND a.created>=? AND a.created<? GROUP BY t.kind",(guild,start,end))
+    tryouts_upcoming=tr("SELECT t.kind,COUNT(*) AS n FROM tryouts a JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket WHERE a.guild=? AND a.status='scheduled' AND t.status='open' AND a.starts>=? AND a.starts<? GROUP BY t.kind",(guild,upcoming_from,upcoming_to))
+    evaluations=tr("SELECT t.kind,COUNT(*) AS n FROM tryout_evaluations e JOIN tryouts a ON a.guild=e.guild AND a.id=e.attempt JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket WHERE e.guild=? AND e.updated>=? AND e.updated<? GROUP BY t.kind",(guild,start,end))
+    pending=tr("""SELECT t.kind,COUNT(*) AS n FROM tryouts a JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket
+        WHERE a.guild=? AND a.status='scheduled' AND t.status='open' AND a.starts<=?
+        AND (NOT EXISTS(SELECT 1 FROM tryout_evaluations e WHERE e.guild=a.guild AND e.attempt=a.id)
+        OR EXISTS(SELECT 1 FROM tryout_evaluators q WHERE q.guild=a.guild AND q.attempt=a.id
+        AND NOT EXISTS(SELECT 1 FROM tryout_evaluations e WHERE e.guild=q.guild AND e.attempt=q.attempt AND e.evaluator=q.evaluator)))
+        GROUP BY t.kind""",(guild,upcoming_from))
+    results=cr("""SELECT team,COUNT(*) AS n,SUM(our_score>their_score) AS wins,
+        SUM(our_score<their_score) AS losses,SUM(our_score=their_score) AS draws FROM results
+        WHERE guild=? AND created>=? AND created<? GROUP BY team""",(guild,start,end))
+    events=cr("SELECT team,kind,COUNT(*) AS n FROM events WHERE guild=? AND status='scheduled' AND starts>=? AND starts<? GROUP BY team,kind",(guild,upcoming_from,upcoming_to))
+    return {"support_new":support_new,"support_closed":support_closed,
+        "applications":{r["kind"]:r["n"] for r in applications},"decisions":{(r["kind"],r["status"]):r["n"] for r in decisions},
+        "open":{r["kind"]:r["n"] for r in open_rows},"tryouts_created":{r["kind"]:r["n"] for r in tryouts_created},
+        "upcoming_tryouts":{r["kind"]:r["n"] for r in tryouts_upcoming},"evaluations":{r["kind"]:r["n"] for r in evaluations},
+        "pending":{r["kind"]:r["n"] for r in pending},"results":{r["team"]:(r["wins"],r["losses"],r["draws"]) for r in results},
+        "events":{(r["team"],r["kind"]):r["n"] for r in events}}
+
 
 
 def count_tickets(guild,viewer,application):
@@ -54,6 +115,7 @@ def match_rows(guild,teams,now):
 def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inventory):
     mentions=discord.AllowedMentions.none()
     setup_lock=asyncio.Lock()
+    briefing_lock=asyncio.Lock()
     registered=False
 
     def is_staff(member):
@@ -221,6 +283,96 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         embed.set_footer(text="Private response • Queues exclude your own applications/tickets")
         return embed
 
+    def weekly_embed(guild,start,end,upcoming_from,upcoming_to,preview=False):
+        stats=weekly_summary(guild_id,start,end,upcoming_from,upcoming_to)
+        title=BRIEF_TITLE+(" (Preview)" if preview else "")
+        embed=discord.Embed(title=title,description=f"Activity: <t:{start}:d> – <t:{end}:d>\nUpcoming: <t:{upcoming_from}:d> – <t:{upcoming_to}:d>",color=0x4389EA)
+        embed.add_field(name="🎫 Support",value=f"New: **{stats['support_new']}** · Closed: **{stats['support_closed']}**\nCurrently open: **{stats['open'].get('support',0)}**",inline=False)
+        for team in ("R6","CS2"):
+            k=team.lower()
+            w,l,d=stats["results"].get(team,(0,0,0))
+            lines=[
+                f"Applications: **{stats['applications'].get(k,0)}** new · **{stats['decisions'].get((k,'accepted'),0)}** accepted · **{stats['decisions'].get((k,'declined'),0)}** declined",
+                f"Open applications: **{stats['open'].get(k,0)}**",
+                f"Tryout sessions scheduled: **{stats['tryouts_created'].get(k,0)}** · Evaluations recorded/updated: **{stats['evaluations'].get(k,0)}**",
+                f"Upcoming tryouts: **{stats['upcoming_tryouts'].get(k,0)}** · Started tryouts awaiting evaluation: **{stats['pending'].get(k,0)}**",
+                f"Results recorded: **{w}W / {l}L / {d}D**",
+                f"Upcoming: **{stats['events'].get((team,'match'),0)}** matches · **{stats['events'].get((team,'scrim'),0)}** scrims"]
+            embed.add_field(name=("🔴 " if team=="R6" else "🔵 ")+team+" Division",value="\n".join(lines),inline=False)
+        roles=staff_roles(guild)
+        # Shared staff report never bypasses the individually restricted moderation view.
+        if roles and all(r.permissions.administrator or r.permissions.moderate_members for r in roles):
+            cases=security.query("SELECT COUNT(*) FROM moderation_cases WHERE guild=? AND created>=? AND created<?",(guild_id,start,end))[0][0]
+            embed.add_field(name="🛡️ Moderation",value=f"**{cases}** cases recorded. Individual details remain available only through the dashboard.",inline=False)
+        else:
+            embed.add_field(name="🛡️ Moderation",value="Restricted; authorized moderators can use the dashboard.",inline=False)
+        embed.add_field(name="Community",value=f"Current server members: **{guild.member_count if guild.member_count is not None else 'Unavailable'}**",inline=False)
+        embed.set_footer(text="Preview only • No message scheduled or posted" if preview else f"Orbital Command • Monday 10 AM Central • Weekly period {end}")
+        return embed
+
+    class BriefingPreviewView(discord.ui.View):
+        def __init__(self,owner):
+            super().__init__(timeout=300)
+            self.owner=owner
+
+        @discord.ui.button(label="Preview Weekly Briefing",emoji="📊",style=discord.ButtonStyle.primary)
+        async def preview(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if interaction.user.id!=self.owner or not await access(interaction):
+                return
+            if not interaction.user.guild_permissions.administrator:
+                return await deny(interaction,"Only administrators can preview the weekly staff briefing.")
+            await interaction.response.defer(ephemeral=True)
+            try:
+                now=int(time.time())
+                local=datetime.fromtimestamp(now,CENTRAL)
+                start=int((local-timedelta(days=7)).timestamp())
+                end=int((local+timedelta(days=7)).timestamp())
+                embed=weekly_embed(interaction.guild,start,now,now,end,preview=True)
+                state=briefing_state(guild_id,now)
+                embed.add_field(name="Next automatic briefing",value=f"<t:{state['next_due']}:F>",inline=False)
+            except Exception:
+                log.exception("Weekly briefing preview failed")
+                return await deny(interaction,"Briefing preview could not be loaded.")
+            await interaction.followup.send(embed=embed,ephemeral=True,allowed_mentions=mentions)
+
+    @tasks.loop(minutes=10)
+    async def weekly_briefing():
+        guild=bot.get_guild(guild_id)
+        if not guild or guild.unavailable or not bot.is_ready():
+            return
+        try:
+            async with briefing_lock:
+                now=int(time.time())
+                state=briefing_state(guild_id,now)
+                if state["next_due"]>now:
+                    return
+                # Catch up the latest due Monday only, not an entire backlog.
+                anchor=weekly_anchor(now)
+                if state["last_posted"] is not None and state["last_posted"]>=anchor:
+                    return
+                inventory=raw_inventory(await guild._state.http.get_all_guild_channels(guild.id))
+                categories=[r for r in inventory if r[2]==4 and category_key(r[3])=="OEC STAFF"]
+                found=[r for r in inventory if channel_key(r[3])==CHANNEL]
+                if len(categories)!=1 or len(found)!=1 or found[0][1]!=categories[0][0] or found[0][2]!=0:
+                    return
+                channel=await guild.fetch_channel(found[0][0])
+                if not isinstance(channel,discord.TextChannel) or channel.category_id!=categories[0][0] or not private_channel(channel):
+                    return
+                # Recover after a restart between posting the message and recording it.
+                marker=f"Orbital Command • Monday 10 AM Central • Weekly period {anchor}"
+                async for message in channel.history(limit=100):
+                    if bot.user and message.author.id==bot.user.id and any(e.title==BRIEF_TITLE and e.footer.text==marker for e in message.embeds):
+                        mark_briefing(guild_id,anchor,message.id)
+                        return
+                embed=weekly_embed(guild,shift_week(anchor,-1),anchor,now,shift_week(anchor,1))
+                if not private_channel(channel):
+                    return
+                message=await channel.send(embed=embed,allowed_mentions=mentions)
+                mark_briefing(guild_id,anchor,message.id)
+                log.info("OEC weekly staff briefing posted for %s",anchor)
+        except Exception:
+            log.exception("OEC weekly staff briefing failed; retry on next check")
+
     class DashboardView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
@@ -243,7 +395,10 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
             except Exception:
                 log.exception("Dashboard query failed: %s",kind)
                 return await deny(interaction,"The requested data could not be loaded. Try again later; no changes were made.")
-            await interaction.followup.send(embed=embed,ephemeral=True,allowed_mentions=mentions)
+            if kind=="overview" and interaction.user.guild_permissions.administrator:
+                await interaction.followup.send(embed=embed,view=BriefingPreviewView(interaction.user.id),ephemeral=True,allowed_mentions=mentions)
+            else:
+                await interaction.followup.send(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
         @discord.ui.button(label="Overview",emoji="🛰️",style=discord.ButtonStyle.primary,row=0,custom_id="oec:dashboard:overview")
         async def overview(self,i:discord.Interaction,b:discord.ui.Button):
@@ -334,3 +489,5 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         if not registered:
             bot.add_view(DashboardView())
             registered=True
+        if not weekly_briefing.is_running():
+            weekly_briefing.start()
