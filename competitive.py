@@ -487,3 +487,6 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             view_registered = True
         if not reminders.is_running():
             reminders.start()
+
+    from scoreboards import register_scoreboards
+    register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories)
