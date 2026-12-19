@@ -18,6 +18,8 @@ log = logging.getLogger("orbital-command.competitive")
 CENTRAL = ZoneInfo("America/Chicago")
 TEAM = Literal["R6", "CS2"]
 ATTENDANCE = Literal["going", "maybe", "unavailable"]
+POSITION = Literal["player", "captain", "coach", "substitute"]
+POSITIONS = ("captain", "coach", "player", "substitute")
 
 
 def db_path():
@@ -45,6 +47,14 @@ def connect():
             opponent TEXT NOT NULL, our_score INTEGER NOT NULL, their_score INTEGER NOT NULL,
             map_name TEXT NOT NULL, creator INTEGER NOT NULL, created INTEGER NOT NULL,
             event_id INTEGER UNIQUE REFERENCES events(id));
+        CREATE TABLE IF NOT EXISTS roster_positions (
+            guild INTEGER NOT NULL, team TEXT NOT NULL, member INTEGER NOT NULL,
+            position TEXT NOT NULL CHECK(position IN ('captain','coach','player','substitute')),
+            actor INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(guild,team,member));
+        CREATE TABLE IF NOT EXISTS roster_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, team TEXT NOT NULL,
+            member INTEGER NOT NULL, actor INTEGER NOT NULL, action TEXT NOT NULL, created INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS roster_audit_team ON roster_audit(guild,team,id);
         CREATE INDEX IF NOT EXISTS events_schedule ON events(guild,team,status,starts);
         CREATE INDEX IF NOT EXISTS results_team ON results(guild,team,id);
     """)
@@ -60,6 +70,28 @@ def write(sql, params=()):
     with closing(connect()) as conn, conn:
         cursor = conn.execute(sql, params)
         return cursor.lastrowid, cursor.rowcount
+
+
+def roster_position(guild,team,member):
+    rows=read("SELECT position FROM roster_positions WHERE guild=? AND team=? AND member=?",(guild,team,member))
+    return rows[0]["position"] if rows else None
+
+
+def set_roster_position(guild,team,member,position,actor,now,action="set"):
+    if team not in ("R6","CS2") or position not in POSITIONS:
+        raise ValueError("Invalid roster team or position.")
+    with closing(connect()) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO roster_positions VALUES(?,?,?,?,?,?)",(guild,team,member,position,actor,now))
+        conn.execute("INSERT INTO roster_audit(guild,team,member,actor,action,created) VALUES(?,?,?,?,?,?)",
+                     (guild,team,member,actor,f"{action}: {position}",now))
+
+
+def clear_roster_position(guild,team,member,actor,now,action="removed",always=False):
+    with closing(connect()) as conn, conn:
+        changed=conn.execute("DELETE FROM roster_positions WHERE guild=? AND team=? AND member=?",(guild,team,member)).rowcount
+        if changed or always:
+            conn.execute("INSERT INTO roster_audit(guild,team,member,actor,action,created) VALUES(?,?,?,?,?,?)",
+                         (guild,team,member,actor,action,now))
 
 
 def parse_start(value):
@@ -130,6 +162,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
     colors = {"R6": 0xE84B55, "CS2": 0x4389EA}
     view_registered = False
     publish_lock = asyncio.Lock()
+    roster_lock = asyncio.Lock()
 
     def unique_role(guild, name):
         found = [role for role in guild.roles if role.name == name and not role.managed]
@@ -146,9 +179,13 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
     def can_view(member, team):
         return member.guild_permissions.administrator or on_roster(member, team)
 
+    def effective_position(member,team):
+        position=roster_position(guild_id,team,member.id)
+        captain=unique_role(member.guild,"Team Captain")
+        return position or ("captain" if captain is not None and captain in member.roles else "player")
+
     def can_manage(member, team):
-        captain = unique_role(member.guild, "Team Captain")
-        return member.guild_permissions.administrator or (captain is not None and captain in member.roles and on_roster(member, team))
+        return member.guild_permissions.administrator or (on_roster(member,team) and effective_position(member,team)=="captain")
 
     async def deny(interaction, message):
         await interaction.response.send_message(message, ephemeral=True, allowed_mentions=mentions)
@@ -502,15 +539,139 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 pass
         await interaction.followup.send(f"Event #{event_id} cancelled. " + ("Team notified." if posted else "Team announcement unavailable; notify the roster manually."),ephemeral=True)
 
-    @bot.tree.command(name="team_roster", description="View current members and captains of the selected roster")
+    async def roster_admin(interaction,team):
+        if not in_guild(interaction) or not interaction.user.guild_permissions.administrator:
+            return await deny(interaction,"Only OEC administrators may change roster membership or positions.")
+        return await access(interaction,team,manage=True)
+
+    def safe_team_role(guild,role):
+        # Never grant a team role carrying moderation or management permissions.
+        ordinary={"view_channel","read_messages","send_messages","read_message_history","add_reactions","embed_links",
+                  "attach_files","external_emojis","external_stickers","use_application_commands","connect",
+                  "speak","stream","use_voice_activation","use_soundboard","use_external_sounds",
+                  "send_voice_messages","send_polls","create_public_threads","create_private_threads",
+                  "send_messages_in_threads","use_embedded_activities"}
+        if any(enabled and name not in ordinary for name,enabled in role.permissions):
+            return False
+        for channel in guild.channels:
+            allow,_=channel.overwrites_for(role).pair()
+            if any(enabled and name not in ordinary for name,enabled in allow):
+                return False
+        return bool(guild.me and guild.me.guild_permissions.manage_roles and role.is_assignable())
+
+    @bot.tree.command(name="team_roster_add",description="Administrator: grant a team role and set a competitive roster position")
+    @app_commands.default_permissions(administrator=True)
+    async def team_roster_add(interaction:discord.Interaction,team:TEAM,member:discord.Member,position:POSITION="player"):
+        if not await roster_admin(interaction,team):
+            return
+        if member.bot:
+            return await deny(interaction,"Bots cannot join a roster.")
+        await interaction.response.defer(ephemeral=True)
+        async with roster_lock:
+            guild=interaction.guild
+            role=unique_role(guild,f"{team} Team")
+            try:
+                target=await guild.fetch_member(member.id)
+            except discord.HTTPException:
+                return await interaction.followup.send("Could not verify the member. No changes made.",ephemeral=True)
+            if not role or not safe_team_role(guild,role):
+                return await interaction.followup.send("Team role is privileged or not assignable. Review role permissions and hierarchy first.",ephemeral=True)
+            if role in target.roles:
+                return await interaction.followup.send("Already on this roster. Use /team_roster_set to change position.",ephemeral=True)
+            try:
+                await target.add_roles(role,reason=f"OEC {team} roster addition by {interaction.user.id}")
+            except discord.HTTPException:
+                return await interaction.followup.send("Discord refused the team role assignment. No roster position recorded.",ephemeral=True)
+            set_roster_position(guild_id,team,target.id,position,interaction.user.id,int(time.time()),"added")
+        await interaction.followup.send(f"Added <@{member.id}> to {team} as **{position.title()}**. No other Discord roles changed.",ephemeral=True,allowed_mentions=mentions)
+
+    @bot.tree.command(name="team_roster_set",description="Administrator: change a current roster member's team-specific position")
+    @app_commands.default_permissions(administrator=True)
+    async def team_roster_set(interaction:discord.Interaction,team:TEAM,member:discord.Member,position:POSITION):
+        if not await roster_admin(interaction,team):
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with roster_lock:
+            try:
+                target=await interaction.guild.fetch_member(member.id)
+            except discord.HTTPException:
+                return await interaction.followup.send("Could not verify the member. No changes made.",ephemeral=True)
+            if not on_roster(target,team):
+                return await interaction.followup.send("Member does not have this team role. Use /team_roster_add first.",ephemeral=True)
+            previous=effective_position(target,team)
+            set_roster_position(guild_id,team,target.id,position,interaction.user.id,int(time.time()),f"changed from {previous}")
+        await interaction.followup.send(f"<@{member.id}>: {team} **{previous.title()} → {position.title()}**. Captain authority applies only to this team in Orbital Command.",ephemeral=True,allowed_mentions=mentions)
+
+    @bot.tree.command(name="team_roster_remove",description="Administrator: remove a member from a competitive team, retaining history")
+    @app_commands.default_permissions(administrator=True)
+    async def team_roster_remove(interaction:discord.Interaction,team:TEAM,member:discord.Member,reason:str):
+        if not await roster_admin(interaction,team):
+            return
+        reason=reason.strip()[:300]
+        if not reason:
+            return await deny(interaction,"Provide a removal reason.")
+        await interaction.response.defer(ephemeral=True)
+        async with roster_lock:
+            guild=interaction.guild
+            role=unique_role(guild,f"{team} Team")
+            try:
+                target=await guild.fetch_member(member.id)
+            except discord.HTTPException:
+                return await interaction.followup.send("Could not verify the member. No changes made.",ephemeral=True)
+            if not role or role not in target.roles or not role.is_assignable():
+                return await interaction.followup.send("Member is not on the roster, or the team role is not assignable.",ephemeral=True)
+            try:
+                await target.remove_roles(role,reason=f"OEC roster removal by {interaction.user.id}: {reason}")
+            except discord.HTTPException:
+                return await interaction.followup.send("Discord refused the role removal. No changes recorded.",ephemeral=True)
+            clear_roster_position(guild_id,team,target.id,interaction.user.id,int(time.time()),f"removed: {reason}",always=True)
+        await interaction.followup.send(f"Removed <@{member.id}> from the {team} roster. Other roles and match history were retained.",ephemeral=True,allowed_mentions=mentions)
+
+    @bot.tree.command(name="team_roster_history",description="Administrator: review the latest roster additions, position changes and removals")
+    @app_commands.default_permissions(administrator=True)
+    async def team_roster_history(interaction:discord.Interaction,team:TEAM):
+        if not await roster_admin(interaction,team):
+            return
+        rows=read("SELECT * FROM roster_audit WHERE guild=? AND team=? ORDER BY id DESC LIMIT 15",(guild_id,team))
+        lines=[f"<t:{r['created']}:d> · <@{r['member']}> · {discord.utils.escape_markdown(r['action'])} · by "+(f"<@{r['actor']}>" if r['actor'] else "Discord role change") for r in rows]
+        await interaction.response.send_message(embed=discord.Embed(title=f"{team} roster audit",description="\n".join(lines)[:3900] or "No recorded changes.",color=colors[team]),ephemeral=True,allowed_mentions=mentions)
+
+    @bot.listen("on_member_update")
+    async def roster_role_changed(before,after):
+        if after.guild.id!=guild_id:
+            return
+        for team in team_categories:
+            role=unique_role(after.guild,f"{team} Team")
+            if role and role in before.roles and role not in after.roles:
+                async with roster_lock:
+                    clear_roster_position(guild_id,team,after.id,0,int(time.time()),"team role removed")
+
+    @bot.listen("on_member_remove")
+    async def roster_member_left(member):
+        if member.guild.id!=guild_id:
+            return
+        async with roster_lock:
+            for team in team_categories:
+                clear_roster_position(guild_id,team,member.id,0,int(time.time()),"member left server")
+
+    @bot.tree.command(name="team_roster", description="View current members and positions of the selected roster")
     async def team_roster(interaction: discord.Interaction, team: TEAM):
         if not await access(interaction,team):
             return
         role = unique_role(interaction.guild,f"{team} Team")
-        captain = unique_role(interaction.guild,"Team Captain")
         members = [member for member in role.members if not member.bot]
-        lines = [f"{'⭐ ' if captain and captain in member.roles else ''}<@{member.id}>" for member in members[:100]]
-        await interaction.response.send_message(embed=discord.Embed(title=f"{team} roster · {len(members)} cached members",description="\n".join(lines)[:3900] or "No members found.",color=colors[team]),ephemeral=True,allowed_mentions=mentions)
+        groups={p:[] for p in POSITIONS}
+        for member in members:
+            groups[effective_position(member,team)].append(f"<@{member.id}>")
+        labels={"captain":"⭐ Captains","coach":"🎧 Coaches","player":"🎮 Players","substitute":"🔄 Substitutes"}
+        embed=discord.Embed(title=f"🛰️ {team} DIVISION | Roster",description=f"{len(members)} roster members (cached)",color=colors[team])
+        for position,people in groups.items():
+            preview=", ".join(people[:30])
+            if len(people)>30:
+                preview+=f" and {len(people)-30} more"
+            embed.add_field(name=f"{labels[position]} · {len(people)}",value=preview or "None assigned",inline=False)
+        embed.set_footer(text="Positions are team-specific • Captains can manage scheduling and recorded results")
+        await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @bot.tree.command(name="match_result", description="Record a team match result and optionally complete a linked event")
     async def match_result(interaction: discord.Interaction, team: TEAM, opponent: str,
