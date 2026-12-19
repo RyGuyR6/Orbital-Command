@@ -176,12 +176,21 @@ async def permissions_audit(interaction: discord.Interaction):
         return
     guild = interaction.guild
     missing = [name for name, _, _ in ROLES if not role_named(guild, name)]
+    roles = await guild.fetch_roles()
+    expected_names = ("OEC Owner", "OEC Executive")
+    expected_ids = set()
+    for name in expected_names:
+        matches = [role for role in roles if role.name == name]
+        if len(matches) == 1 and not matches[0].managed:
+            expected_ids.add(matches[0].id)
+    approved = [role.name for role in roles if role.id in expected_ids and role.permissions.administrator]
     risky = [
-        role.name for role in guild.roles
-        if role != guild.default_role and role.permissions.administrator and role.name not in {"OEC Owner"}
+        f"{role.name} ({role.id})" for role in roles
+        if role.permissions.administrator and role.id not in expected_ids
     ]
     lines = [
         f"Missing managed roles: {', '.join(missing) if missing else 'none'}",
+        f"Approved roles with Administrator: {', '.join(approved) if approved else 'none'}",
         f"Unexpected administrator roles: {', '.join(risky) if risky else 'none'}",
         "Excluded roles Partner/Veteran: not managed by Orbital Command",
     ]
