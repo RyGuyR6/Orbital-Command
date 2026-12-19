@@ -694,6 +694,32 @@ async def post_game_roles(interaction: discord.Interaction):
     await interaction.followup.send(f"Gaming role panel posted in {target.mention}.", ephemeral=True)
 
 
+@bot.tree.command(name="audit_game_roles", description="Diagnose gaming role eligibility without changing permissions")
+@app_commands.default_permissions(administrator=True)
+async def audit_game_roles(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(title="Gaming role eligibility audit", color=0x00AAFF)
+    for name in GAME_ROLE_NAMES:
+        matches = [r for r in guild.roles if r.name.casefold() == name.casefold()]
+        reasons = []
+        if len(matches) != 1:
+            reasons.append(f"Matching roles: {len(matches)}")
+        for role in matches:
+            if not role.is_assignable():
+                reasons.append(f"Not assignable: managed={role.managed}, position={role.position}, bot position={guild.me.top_role.position}")
+            perms = [p for p, enabled in role.permissions if enabled]
+            if perms:
+                reasons.append("Server permissions: " + ", ".join(perms))
+            grants = [f"{ch.name}: " + ", ".join(p for p, v in ch.overwrites_for(role) if v is True) for ch in guild.channels if any(v is True for _, v in ch.overwrites_for(role))]
+            if grants:
+                reasons.append("Channel grants: " + "; ".join(grants))
+        embed.add_field(name=name, value=("\n".join(reasons) or "Eligible")[:1024], inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
