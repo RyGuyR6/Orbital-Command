@@ -226,8 +226,8 @@ OEC_STAFF_MIGRATION = {
 @app_commands.default_permissions(administrator=True)
 async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
     guild = interaction.guild
-    if guild is None or guild.id != 1067377543629508618 or interaction.user.id != guild.owner_id:
-        return await interaction.response.send_message("Only the OEC server owner can run this command.", ephemeral=True)
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     members = {}
     async for member in guild.fetch_members(limit=None):
@@ -256,7 +256,7 @@ async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
         if role in member.roles:
             continue
         try:
-            await member.add_roles(role, reason="OEC staff migration confirmed by server owner")
+            await member.add_roles(role, reason="OEC staff migration confirmed by a Discord administrator")
         except discord.HTTPException:
             return await interaction.followup.send(
                 f"Stopped after adding {added} assignments. Check role permissions, then rerun.",
