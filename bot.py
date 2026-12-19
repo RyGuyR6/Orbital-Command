@@ -1433,6 +1433,10 @@ from security import register_security
 register_security(bot, LOBBY_GUILD, STAFF_ROLES, channel_named)
 
 
+from competitive import register_competitive
+register_competitive(bot, LOBBY_GUILD, TEAM_CATEGORIES, category_key, channel_key)
+
+
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is required")
