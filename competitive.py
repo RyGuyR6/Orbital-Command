@@ -392,7 +392,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         )
         embed.add_field(
             name="🏆 Captain controls",
-            value="`/scrim_cancel` — cancel an event with a reason\n`/scrim_publish` — retry a failed announcement\n`/match_result` — record the score\n`/match_history` — view results and team record",
+            value="**Upcoming Events** → select an event to view attendance or cancel it.\n**Results** → record a score or link a started event.\n`/scrim_publish` — retry a failed announcement.",
             inline=False,
         )
         embed.set_footer(text="Orbital Command • Team Operations • Reminders approximately one hour before eligible events")
@@ -468,6 +468,181 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             return await deny(interaction, "OEC only.")
         await handle_rsvp(interaction,event_by_id(guild_id,event_id),status)
 
+    async def operations_access(interaction,team,owner,manage=False):
+        if not in_guild(interaction) or interaction.user.id!=owner:
+            return await deny(interaction,"This private team menu belongs to another member.")
+        return await access(interaction,team,manage=manage)
+
+    def selected_event(team,event_id):
+        event=event_by_id(guild_id,event_id)
+        return event if event and event["team"]==team and event["status"]=="scheduled" else None
+
+    class CancelEventModal(discord.ui.Modal):
+        def __init__(self,team,owner,event):
+            super().__init__(title=f"{team} | Cancel event #{event['id']}",timeout=300)
+            self.team,self.owner,self.event_id=team,owner,event["id"]
+            self.submitted=False
+            self.reason=discord.ui.TextInput(label="Reason for cancellation",style=discord.TextStyle.paragraph,max_length=500,
+                placeholder="Submitting cancels this event and announces the reason.")
+            self.add_item(self.reason)
+
+        async def on_submit(self,interaction:discord.Interaction):
+            if not await operations_access(interaction,self.team,self.owner,manage=True):
+                return
+            if self.submitted or not selected_event(self.team,self.event_id):
+                return await deny(interaction,"This event is no longer available to cancel.")
+            if not self.reason.value.strip():
+                return await deny(interaction,"Provide a cancellation reason. No change made.")
+            self.submitted=True
+            await scrim_cancel.callback(interaction,self.event_id,self.reason.value)
+
+    class ResultConfirm(discord.ui.View):
+        def __init__(self,team,owner,opponent,ours,theirs,map_name,event_id):
+            super().__init__(timeout=300)
+            self.team,self.owner=team,owner
+            self.opponent,self.ours,self.theirs,self.map_name,self.event_id=opponent,ours,theirs,map_name,event_id
+            self.submitted=False
+
+        async def interaction_check(self,interaction):
+            if not await operations_access(interaction,self.team,self.owner,manage=True):
+                return False
+            if self.submitted:
+                return await deny(interaction,"This result form has already been submitted or cancelled.")
+            return True
+
+        @discord.ui.button(label="Confirm Result",emoji="✅",style=discord.ButtonStyle.success)
+        async def confirm(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if self.submitted:
+                return await deny(interaction,"This result has already been submitted.")
+            if self.event_id is not None:
+                event=selected_event(self.team,self.event_id)
+                if not event or event["starts"]>int(time.time()) or event["opponent"]!=self.opponent:
+                    return await deny(interaction,"The event is no longer eligible for a result. Reopen the event list.")
+            self.submitted=True
+            await match_result.callback(interaction,self.team,self.opponent,self.ours,self.theirs,self.map_name,self.event_id)
+
+        @discord.ui.button(label="Discard",style=discord.ButtonStyle.secondary)
+        async def discard(self,interaction:discord.Interaction,button:discord.ui.Button):
+            self.submitted=True
+            await interaction.response.edit_message(content="Result discarded. No record saved.",embed=None,view=None)
+            self.stop()
+
+    class ResultModal(discord.ui.Modal):
+        def __init__(self,team,owner,event=None):
+            super().__init__(title=f"{team} | Record match result",timeout=300)
+            self.team,self.owner=team,owner
+            self.event_id=event["id"] if event else None
+            self.linked_opponent=event["opponent"] if event else None
+            self.submitted=False
+            self.opponent=discord.ui.TextInput(label="Opponent",max_length=100)
+            self.ours=discord.ui.TextInput(label="OEC score",max_length=3,placeholder="0–999")
+            self.theirs=discord.ui.TextInput(label="Opponent score",max_length=3,placeholder="0–999")
+            self.map_name=discord.ui.TextInput(label="Map or series",max_length=100,default="Series")
+            if not event:
+                self.add_item(self.opponent)
+            for item in (self.ours,self.theirs,self.map_name):
+                self.add_item(item)
+
+        async def on_submit(self,interaction:discord.Interaction):
+            if not await operations_access(interaction,self.team,self.owner,manage=True):
+                return
+            if self.submitted:
+                return await deny(interaction,"This form has already been submitted.")
+            if self.event_id is not None:
+                event=selected_event(self.team,self.event_id)
+                if not event or event["starts"]>int(time.time()) or event["opponent"]!=self.linked_opponent:
+                    return await deny(interaction,"The linked event is no longer eligible for a result.")
+            opponent=(self.linked_opponent if self.event_id is not None else self.opponent.value).strip()
+            map_name=self.map_name.value.strip()
+            try:
+                ours,theirs=int(self.ours.value.strip()),int(self.theirs.value.strip())
+            except ValueError:
+                return await deny(interaction,"Scores must be whole numbers from 0 to 999. Nothing saved.")
+            if not (0<=ours<=999 and 0<=theirs<=999 and opponent and map_name):
+                return await deny(interaction,"Enter valid scores, opponent and map or series. Nothing saved.")
+            self.submitted=True
+            embed=discord.Embed(title=f"{self.team} | Confirm result",
+                description=f"OEC **{ours} – {theirs}** {discord.utils.escape_markdown(opponent)}",
+                color=colors[self.team])
+            embed.add_field(name="Map / series",value=map_name,inline=False)
+            embed.add_field(name="Linked event",value=f"#{self.event_id} (will be completed)" if self.event_id else "None — standalone result",inline=False)
+            embed.set_footer(text="Manual entry • Nothing saved until confirmed")
+            await interaction.response.send_message(embed=embed,view=ResultConfirm(self.team,self.owner,opponent,ours,theirs,map_name,self.event_id),
+                ephemeral=True,allowed_mentions=mentions)
+
+    class EventActions(discord.ui.View):
+        def __init__(self,team,owner,event):
+            super().__init__(timeout=300)
+            self.team,self.owner,self.event_id=team,owner,event["id"]
+            self.record.disabled=event["starts"]>int(time.time())
+
+        async def interaction_check(self,interaction):
+            return await operations_access(interaction,self.team,self.owner,manage=True)
+
+        @discord.ui.button(label="Cancel Event",emoji="❌",style=discord.ButtonStyle.danger)
+        async def cancel(self,interaction:discord.Interaction,button:discord.ui.Button):
+            event=selected_event(self.team,self.event_id)
+            if not event:
+                return await deny(interaction,"Event is no longer open.")
+            await interaction.response.send_modal(CancelEventModal(self.team,self.owner,event))
+
+        @discord.ui.button(label="Record Result",emoji="🏆",style=discord.ButtonStyle.success)
+        async def record(self,interaction:discord.Interaction,button:discord.ui.Button):
+            event=selected_event(self.team,self.event_id)
+            if not event or event["starts"]>int(time.time()):
+                return await deny(interaction,"Only events that have started can receive a linked result.")
+            await interaction.response.send_modal(ResultModal(self.team,self.owner,event))
+
+    class EventPicker(discord.ui.View):
+        def __init__(self,team,owner,rows,results_only=False):
+            super().__init__(timeout=300)
+            self.team,self.owner,self.results_only=team,owner,results_only
+            self.event_ids={r["id"] for r in rows}
+            options=[discord.SelectOption(label=f"#{r['id']} · {r['opponent']}"[:100],
+                description=f"{r['kind'].title()} · {datetime.fromtimestamp(r['starts'],CENTRAL):%b %d %Y %H:%M} CT"[:100],
+                value=str(r["id"])) for r in rows[:25]]
+            self.picker=discord.ui.Select(placeholder="Choose an event",min_values=1,max_values=1,options=options)
+            self.picker.callback=self.choose
+            self.add_item(self.picker)
+
+        async def interaction_check(self,interaction):
+            return await operations_access(interaction,self.team,self.owner,manage=self.results_only)
+
+        async def choose(self,interaction):
+            event_id=int(self.picker.values[0])
+            if event_id not in self.event_ids:
+                return await deny(interaction,"Invalid event selection.")
+            event=selected_event(self.team,event_id)
+            if not event:
+                return await deny(interaction,"Event is no longer open. Refresh the schedule.")
+            if self.results_only:
+                if event["starts"]>int(time.time()):
+                    return await deny(interaction,"The event has not started.")
+                await interaction.response.send_modal(ResultModal(self.team,self.owner,event))
+            else:
+                await scrim_details.callback(interaction,event_id)
+
+    class ResultActions(discord.ui.View):
+        def __init__(self,team,owner):
+            super().__init__(timeout=300)
+            self.team,self.owner=team,owner
+
+        async def interaction_check(self,interaction):
+            return await operations_access(interaction,self.team,self.owner,manage=True)
+
+        @discord.ui.button(label="Record Match Result",emoji="🏆",style=discord.ButtonStyle.success)
+        async def record(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await interaction.response.send_modal(ResultModal(self.team,self.owner))
+
+        @discord.ui.button(label="Link Scheduled Event",emoji="📅",style=discord.ButtonStyle.primary)
+        async def link(self,interaction:discord.Interaction,button:discord.ui.Button):
+            rows=read("SELECT * FROM events WHERE guild=? AND team=? AND status='scheduled' AND starts<=? ORDER BY starts DESC LIMIT 25",
+                      (guild_id,self.team,int(time.time())))
+            if not rows:
+                return await deny(interaction,"No started, open events are available to link. You can record a standalone result.")
+            await interaction.response.send_message("Choose a started event to complete with a result.",
+                view=EventPicker(self.team,self.owner,rows,results_only=True),ephemeral=True,allowed_mentions=mentions)
+
     @bot.tree.command(name="scrim_list", description="View upcoming or recently started events for your team")
     async def scrim_list(interaction: discord.Interaction, team: TEAM):
         if not await access(interaction,team):
@@ -479,7 +654,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         if len(body)>3700:
             body = body[:3700]+"…"
         embed = discord.Embed(title=f"{team} schedule",description=body or "No upcoming or recently started events.",color=colors[team])
-        await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+        if rows:
+            await interaction.response.send_message(embed=embed,view=EventPicker(team,interaction.user.id,rows),ephemeral=True,allowed_mentions=mentions)
+        else:
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @bot.tree.command(name="scrim_details", description="See event information and roster attendance")
     async def scrim_details(interaction: discord.Interaction, event_id: int):
@@ -506,7 +684,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 preview += f" and {len(members)-30} more"
             embed.add_field(name=f"{status.title()} ({len(members)})",value=preview or "None",inline=False)
         embed.add_field(name="No RSVP",value=str(max(0,len(roster)-sum(map(len,groups.values())))) + " (cached roster)",inline=False)
-        await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+        if event["status"]=="scheduled" and can_manage(interaction.user,event["team"]):
+            await interaction.response.send_message(embed=embed,view=EventActions(event["team"],interaction.user.id,event),ephemeral=True,allowed_mentions=mentions)
+        else:
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @bot.tree.command(name="scrim_cancel", description="Cancel a scheduled scrim or match and retain its history")
     async def scrim_cancel(interaction: discord.Interaction, event_id: int, reason: str):
@@ -820,6 +1001,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         opponent, map_name = opponent.strip(), map_name.strip()
         if not 1 <= len(opponent) <= 100 or not 1 <= len(map_name) <= 100 or (event_id is not None and not 1 <= event_id <= 2**63-1):
             return await deny(interaction,"Provide a valid opponent, map/series name and optional event ID.")
+        if not (0<=our_score<=999 and 0<=their_score<=999):
+            return await deny(interaction,"Scores must be whole numbers from 0 to 999.")
         channel = private_channel(interaction.guild,team,"match-results")
         if not channel:
             return await deny(interaction,"Match-results channel is unavailable or not private.")
@@ -846,7 +1029,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         totals = read("SELECT COUNT(*),SUM(our_score>their_score),SUM(our_score<their_score),SUM(our_score=their_score) FROM results WHERE guild=? AND team=?",(guild_id,team))[0]
         lines = [f"#{r['id']} · **{r['our_score']}–{r['their_score']}** vs {discord.utils.escape_markdown(r['opponent'])} ({discord.utils.escape_markdown(r['map_name'])})" for r in rows]
         embed = discord.Embed(title=f"{team} results · {totals[1] or 0}W / {totals[2] or 0}L / {totals[3] or 0}D",description="\n".join(lines)[:3900] or "No results recorded.",color=colors[team])
-        await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+        if can_manage(interaction.user,team):
+            await interaction.response.send_message(embed=embed,view=ResultActions(team,interaction.user.id),ephemeral=True,allowed_mentions=mentions)
+        else:
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
 
     @tasks.loop(minutes=5)
     async def reminders():
