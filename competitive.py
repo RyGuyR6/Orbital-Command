@@ -165,6 +165,36 @@ def save_result(guild, team, opponent, ours, theirs, map_name, creator, now, eve
         return cursor.lastrowid
 
 
+
+def performance_snapshot(guild,team,now,days=None):
+    """Recorded rows, not necessarily distinct matches; timestamps are entry dates."""
+    from scoreboards import prepare_db
+    if team not in ("R6","CS2") or days not in (None,7,30):
+        raise ValueError("Invalid team or report period")
+    since=0 if days is None else now-days*86400
+    params=(guild,team,since,now)
+    scope="guild=? AND team=? AND created>=? AND created<=?"
+    with closing(prepare_db(connect)) as conn:
+        totals=conn.execute(f"""SELECT COUNT(*) AS n,COALESCE(SUM(our_score>their_score),0) AS wins,
+          COALESCE(SUM(our_score<their_score),0) AS losses,COALESCE(SUM(our_score=their_score),0) AS draws
+          FROM results WHERE {scope}""",params).fetchone()
+        recent=conn.execute(f"SELECT id,opponent,map_name,our_score,their_score,created FROM results WHERE {scope} ORDER BY created DESC,id DESC LIMIT 5",params).fetchall()
+        approved=conn.execute("""SELECT COUNT(DISTINCT r.id) FROM results r JOIN scoreboard_drafts d ON d.result_id=r.id
+          AND d.guild=r.guild AND d.team=r.team AND d.status='approved'
+          WHERE r.guild=? AND r.team=? AND r.created>=? AND r.created<=?""",params).fetchone()[0]
+        players=conn.execute("""SELECT MAX(p.name) AS name,COUNT(*) AS games, SUM(p.kills) AS kills,
+          SUM(p.deaths) AS deaths,SUM(p.assists) AS assists, COUNT(p.kills) AS known_k,
+          COUNT(p.deaths) AS known_d,COUNT(p.assists) AS known_a
+          FROM scoreboard_player_stats p JOIN results r ON r.id=p.result_id AND r.guild=p.guild AND r.team=p.team
+          JOIN scoreboard_drafts d ON d.result_id=r.id AND d.guild=r.guild AND d.team=r.team AND d.status='approved'
+          WHERE r.guild=? AND r.team=? AND r.created>=? AND r.created<=?
+          GROUP BY p.name_key ORDER BY games DESC,LOWER(MAX(p.name)),p.name_key LIMIT 8""",params).fetchall()
+        upcoming=conn.execute("SELECT kind,COUNT(*) AS n FROM events WHERE guild=? AND team=? AND status='scheduled' AND starts>? AND starts<=? GROUP BY kind",
+            (guild,team,now,now+7*86400)).fetchall()
+    return {"totals":dict(totals),"recent":recent,"approved":approved,"players":players,
+            "upcoming":{r["kind"]:r["n"] for r in upcoming}}
+
+
 def register_competitive(bot, guild_id, team_categories, category_key, channel_key):
     mentions = discord.AllowedMentions.none()
     colors = {"R6": 0xE84B55, "CS2": 0x4389EA}
@@ -1425,6 +1455,173 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 log.exception("Division layout stopped")
                 await interaction.followup.send(f"Setup stopped: {str(error)[:300]}. "+("No changes made." if not progress else "Some steps completed; rerun preview before trying again. No channels were deleted.")+"\n"+"\n".join(progress)[:1100],ephemeral=True,allowed_mentions=mentions)
 
+
+    performance_lock=asyncio.Lock()
+    PERFORMANCE_TITLE="📊 ORBITAL ESPORTS | Competitive Performance"
+
+    def performance_embed(guild,team,days=None):
+        now=int(time.time())
+        data=performance_snapshot(guild.id,team,now,days)
+        totals=data["totals"]
+        n,w,l,d=(totals[k] for k in ("n","wins","losses","draws"))
+        rate=f"{w/n*100:.1f}%" if n else "Not available"
+        period="All time" if days is None else f"Last {days} days"
+        embed=discord.Embed(title=f"📊 {team} DIVISION | Performance",description=f"**{period}** · refreshed <t:{now}:R>\nRecorded map or series results; not necessarily unique matches.",color=colors[team])
+        embed.add_field(name="Win rate",value=f"**{rate}**",inline=True)
+        embed.add_field(name="Record",value=f"**{w}W / {l}L / {d}D**",inline=True)
+        embed.add_field(name="Recorded results",value=str(n),inline=True)
+        recent=[]
+        for row in data["recent"]:
+            icon="🟢" if row["our_score"]>row["their_score"] else "🔴" if row["our_score"]<row["their_score"] else "⚪"
+            opponent=discord.utils.escape_markdown(row["opponent"][:80])
+            map_name=discord.utils.escape_markdown(row["map_name"][:60])
+            recent.append(f"{icon} **{row['our_score']}–{row['their_score']}** vs {opponent} · {map_name} · <t:{row['created']}:d>")
+        embed.add_field(name="Latest five recorded results",value=("\n".join(recent) or "No results recorded in this period.")[:1024],inline=False)
+        role=unique_role(guild,f"{team} Team")
+        if role:
+            groups={k:0 for k in POSITIONS}
+            for member in role.members:
+                if not member.bot:
+                    groups[effective_position(member,team)]+=1
+            roster=" · ".join(f"{k.title()}: **{v}**" for k,v in groups.items())
+            embed.add_field(name=f"Current roster ({sum(groups.values())}, cached)",value=roster,inline=False)
+        else:
+            embed.add_field(name="Current roster",value="Role unavailable or ambiguous.",inline=False)
+        upcoming=data["upcoming"]
+        embed.add_field(name="Next 7 days",value=f"Matches: **{upcoming.get('match',0)}** · Scrims: **{upcoming.get('scrim',0)}**",inline=False)
+        coverage=f"**{data['approved']} of {n}** recorded results have approved scoreboard evidence."
+        lines=[]
+        for row in data["players"]:
+            def stat(key,known):
+                return "?" if row[key] is None else f"{row[key]} ({row[known]}/{row['games']})"
+            lines.append(f"**{discord.utils.escape_markdown(row['name'][:60])}** · {row['games']} result(s)\nK {stat('kills','known_k')} · D {stat('deaths','known_d')} · A {stat('assists','known_a')}")
+        if lines:
+            player_text=coverage+"\nMost recorded appearances (up to 8):\n"+"\n".join(lines)
+        else:
+            player_text=coverage+"\nNo approved player data in this period. Recognition must be configured separately; this dashboard never scans images."
+        embed.add_field(name="Approved player stats",value=player_text[:1024],inline=False)
+        embed.set_footer(text="Win rate = wins / recorded results; draws included. Filters use record dates. K/D/A coverage = known / recorded. Unknown is not zero.")
+        return embed
+
+    class PerformanceDetail(discord.ui.View):
+        def __init__(self,team,owner,days=None):
+            super().__init__(timeout=300)
+            self.team,self.owner,self.days=team,owner,days
+
+        async def interaction_check(self,interaction):
+            if interaction.user.id!=self.owner or division_panel_team(interaction,"match-results")!=self.team:
+                return await deny(interaction,"This private report is not available to you.")
+            return True
+
+        async def show(self,interaction,days):
+            try:
+                embed=performance_embed(interaction.guild,self.team,days)
+            except (sqlite3.Error,ValueError):
+                log.exception("Competitive performance query failed")
+                return await deny(interaction,"Performance data could not be loaded.")
+            self.days=days
+            await interaction.response.edit_message(embed=embed,view=self,allowed_mentions=mentions)
+
+        @discord.ui.button(label="7 Days",style=discord.ButtonStyle.secondary,row=0)
+        async def week(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,7)
+
+        @discord.ui.button(label="30 Days",style=discord.ButtonStyle.secondary,row=0)
+        async def month(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,30)
+
+        @discord.ui.button(label="All Time",style=discord.ButtonStyle.secondary,row=0)
+        async def total(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,None)
+
+        @discord.ui.button(label="Refresh",emoji="🔄",style=discord.ButtonStyle.primary,row=0)
+        async def refresh(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.show(interaction,self.days)
+
+        @discord.ui.button(label="Match History",emoji="🏆",style=discord.ButtonStyle.secondary,row=1)
+        async def history(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await match_history.callback(interaction,self.team)
+
+        @discord.ui.button(label="Team Roster",emoji="📋",style=discord.ButtonStyle.secondary,row=1)
+        async def roster(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await team_roster.callback(interaction,self.team)
+
+        @discord.ui.button(label="Player Stats",emoji="🎯",style=discord.ButtonStyle.secondary,row=1)
+        async def players(self,interaction:discord.Interaction,button:discord.ui.Button):
+            command=bot.tree.get_command("player_stats")
+            if command is None:
+                return await deny(interaction,"Player statistics are unavailable.")
+            await command.callback(interaction,self.team,"")
+
+    class PerformancePanel(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="View Performance",emoji="📊",style=discord.ButtonStyle.primary,custom_id="oec:performance:open")
+        async def open_report(self,interaction:discord.Interaction,button:discord.ui.Button):
+            team=division_panel_team(interaction,"match-results")
+            if not team:
+                return await deny(interaction,"Only authorized members can open this division's performance dashboard.")
+            await interaction.response.defer(ephemeral=True)
+            try:
+                embed=performance_embed(interaction.guild,team)
+            except (sqlite3.Error,ValueError):
+                log.exception("Competitive performance query failed")
+                return await interaction.followup.send("Performance data could not be loaded.",ephemeral=True)
+            if division_panel_team(interaction,"match-results")!=team:
+                return await interaction.followup.send("Team access changed; report not sent.",ephemeral=True)
+            await interaction.followup.send(embed=embed,view=PerformanceDetail(team,interaction.user.id),ephemeral=True,allowed_mentions=mentions)
+
+    @bot.tree.command(name="setup_performance_dashboard",description="Post or refresh private competitive performance panels for both divisions")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_performance_dashboard(interaction:discord.Interaction):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can set up both performance dashboards.")
+        await interaction.response.defer(ephemeral=True)
+        guild=interaction.guild
+        async with performance_lock:
+            channels={team:private_channel(guild,team,"match-results") for team in team_categories}
+            if any(ch is None or not ch.permissions_for(guild.me).read_message_history for ch in channels.values()):
+                return await interaction.followup.send("Both match-results channels must be verified private with bot history access. No panels posted.",ephemeral=True)
+            results=[]
+            try:
+                write("""CREATE TABLE IF NOT EXISTS performance_panels(guild INTEGER NOT NULL,channel INTEGER NOT NULL,message INTEGER NOT NULL,PRIMARY KEY(guild,channel))""")
+                for team,ch in channels.items():
+                    if private_channel(guild,team,"match-results")!=ch:
+                        raise ValueError("Division channel access changed.")
+                    title=f"{PERFORMANCE_TITLE} | {team}"
+                    embed=discord.Embed(title=title,description="Open the live performance dashboard to review recorded results, win rate, current roster, scheduled events and approved player statistics. Choose 7 days, 30 days or all time. Reports are visible only to you.",color=colors[team])
+                    embed.set_footer(text="Orbital Command • Read-only • No screenshot processing or additional API calls")
+                    old=None
+                    saved=read("SELECT message FROM performance_panels WHERE guild=? AND channel=?",(guild.id,ch.id))
+                    if saved:
+                        try:
+                            candidate=await ch.fetch_message(saved[0]["message"])
+                            if candidate.author.id==bot.user.id and any(e.title==title for e in candidate.embeds):
+                                old=candidate
+                        except discord.NotFound:
+                            pass
+                    if old is None:
+                        async for candidate in ch.history(limit=200):
+                            if candidate.author.id==bot.user.id and any(e.title==title for e in candidate.embeds):
+                                old=candidate
+                                break
+                    if private_channel(guild,team,"match-results")!=ch:
+                        raise ValueError("Division channel access changed.")
+                    message=await old.edit(embed=embed,view=PerformancePanel(),allowed_mentions=mentions) if old else await ch.send(embed=embed,view=PerformancePanel(),allowed_mentions=mentions)
+                    write("INSERT OR REPLACE INTO performance_panels VALUES(?,?,?)",(guild.id,ch.id,message.id))
+                    pinned=True
+                    try:
+                        if not message.pinned:
+                            await message.pin(reason="OEC competitive performance dashboard")
+                    except discord.HTTPException:
+                        pinned=False
+                    results.append(f"{team}: {ch.mention}"+("" if pinned else " (pin unavailable)"))
+            except (sqlite3.Error,discord.HTTPException,ValueError):
+                log.exception("Performance panel setup stopped")
+                return await interaction.followup.send("Setup stopped. No channels or existing records deleted. Rerun to retry. "+", ".join(results),ephemeral=True,allowed_mentions=mentions)
+            await interaction.followup.send("Performance dashboards ready:\n"+"\n".join(results),ephemeral=True,allowed_mentions=mentions)
+
     @tasks.loop(minutes=5)
     async def attendance_refresh():
         guild=bot.get_guild(guild_id)
@@ -1480,6 +1677,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             bot.add_view(SchedulePanel())
             bot.add_view(DivisionRosterView())
             bot.add_view(DivisionResultsView())
+            bot.add_view(PerformancePanel())
             view_registered = True
         if not reminders.is_running():
             reminders.start()
