@@ -496,6 +496,23 @@ async def setup_team_channels(interaction: discord.Interaction):
     )
 
 
+def raw_team_channel_inventory(raw):
+    if not isinstance(raw,list):
+        raise ValueError("Channel inventory must be a list")
+    inventory=[]
+    seen=set()
+    for entry in raw:
+        channel_id=int(entry["id"])
+        parent_id=int(entry["parent_id"]) if entry.get("parent_id") is not None else None
+        kind=entry["type"]
+        name=entry["name"]
+        if type(kind) is not int or not isinstance(name,str) or channel_id in seen:
+            raise ValueError("Malformed or duplicate channel record")
+        inventory.append((channel_id,parent_id,kind,name))
+        seen.add(channel_id)
+    return inventory
+
+
 @bot.tree.command(name="setup_team_chat", description="Create missing private R6 and CS2 team text chats without changing existing channels")
 @app_commands.default_permissions(administrator=True)
 async def setup_team_chat(interaction: discord.Interaction):
@@ -507,26 +524,52 @@ async def setup_team_chat(interaction: discord.Interaction):
     if not me or not (me.guild_permissions.manage_channels and me.guild_permissions.manage_roles):
         return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles.", ephemeral=True)
     roles = await guild.fetch_roles()
+    fallback = False
     try:
         channels = await guild.fetch_channels()
-    except discord.InvalidData:
-        return await interaction.followup.send("Discord returned an incomplete channel inventory. No channels were created.", ephemeral=True)
+        inventory = [
+            (ch.id, getattr(ch,"category_id",None), ch.type.value, ch.name)
+            for ch in channels
+        ]
+    except discord.InvalidData as error:
+        # discord.py aborts conversion of the *entire* payload for an unknown
+        # Discord channel type. Inspect the same API's raw records instead,
+        # retaining unknown types for duplicate-name checks. Do not rely on cache.
+        log.warning("OEC team-chat channel conversion failed: %s; trying raw inventory",error)
+        fallback = True
+        try:
+            raw = await guild._state.http.get_all_guild_channels(guild.id)
+            inventory = raw_team_channel_inventory(raw)
+        except (discord.HTTPException, AttributeError, TypeError, ValueError, KeyError) as exc:
+            log.warning("OEC team-chat raw inventory unavailable: %s",type(exc).__name__)
+            return await interaction.followup.send("Could not verify the complete channel inventory, including unsupported types. No channels were created.",ephemeral=True)
+    except discord.HTTPException as error:
+        return await interaction.followup.send(f"Could not retrieve channels (Discord code {error.code}). No channels were created.",ephemeral=True)
     plans = []
     for team, logical in TEAM_CATEGORIES.items():
         team_roles = [role for role in roles if role.name == f"{team} Team"]
-        categories = [ch for ch in channels if isinstance(ch, discord.CategoryChannel) and category_key(ch.name) == logical]
+        categories = [row for row in inventory if row[2]==4 and category_key(row[3])==logical]
         if len(team_roles) != 1 or team_roles[0].managed or len(categories) != 1:
             return await interaction.followup.send(f"{team}: expected one team role and one team category. No channels were created.", ephemeral=True)
-        role, category = team_roles[0], categories[0]
-        found = [ch for ch in channels if getattr(ch,"category_id",None)==category.id and channel_key(ch.name)=="team-chat"]
-        if len(found)>1 or (found and not isinstance(found[0],discord.TextChannel)):
+        role, record = team_roles[0], categories[0]
+        found = [row for row in inventory if row[1]==record[0] and channel_key(row[3])=="team-chat"]
+        if len(found)>1 or (found and found[0][2]!=0):
             return await interaction.followup.send(f"{team}: duplicate or mismatched team-chat. No channels were created.",ephemeral=True)
+        try:
+            category = await guild.fetch_channel(record[0])
+            existing = await guild.fetch_channel(found[0][0]) if found else None
+        except (discord.HTTPException,discord.InvalidData):
+            return await interaction.followup.send(f"{team}: could not verify the specific team category or existing chat. No channels were created.",ephemeral=True)
+        if not isinstance(category,discord.CategoryChannel) or category_key(category.name)!=logical or (
+            existing is not None and (not isinstance(existing,discord.TextChannel) or existing.category_id!=category.id or channel_key(existing.name)!="team-chat")
+        ):
+            return await interaction.followup.send(f"{team}: category or chat changed during verification. No channels were created.",ephemeral=True)
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False,connect=False),
             role: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,connect=True,speak=True),
             me: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,manage_channels=True,manage_roles=True),
         }
-        plans.append((team,category,found[0] if found else None,overwrites))
+        plans.append((team,category,existing,overwrites))
     results=[]
     for team,category,existing,overwrites in plans:
         if existing:
@@ -537,6 +580,8 @@ async def setup_team_chat(interaction: discord.Interaction):
             results.append(f"{team}: created {created.mention}.")
         except discord.HTTPException as error:
             results.append(f"{team}: creation failed (Discord code {error.code}).")
+    if fallback:
+        results.append("Verified via raw Discord inventory; unsupported channel types were not modified.")
     await interaction.followup.send("\n".join(results),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
 
