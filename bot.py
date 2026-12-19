@@ -516,6 +516,35 @@ async def audit_bot_access(interaction: discord.Interaction):
     )
 
 
+@bot.tree.command(name="post_welcome", description="Publish the official OEC welcome alert")
+@app_commands.default_permissions(administrator=True)
+async def post_welcome(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    target = channel_named(guild, "welcome")
+    if not isinstance(target, discord.TextChannel):
+        return await interaction.followup.send("Live welcome channel not found. Run /setup first.", ephemeral=True)
+    def mention(name):
+        channel = channel_named(guild, name)
+        return channel.mention if channel else f"#{name}"
+    embed = discord.Embed(
+        title="🌐 WELCOME TO ORBITAL ESPORTS",
+        description="**Enter the Orbit.**\nWelcome to OEC — a community built for competitive gaming, content creators, and players who share a passion for esports.",
+        color=0x00AAFF,
+    )
+    embed.add_field(name="🚀 Your First Steps", value=f"Read {mention('rules')} • Explore {mention('roles')} • Introduce yourself in {mention('general')}.", inline=False)
+    embed.add_field(name="🎮 Find Your Squad", value=f"Connect with teammates in {mention('looking-for-group')} and share highlights in {mention('clips-and-media')}.", inline=False)
+    embed.add_field(name="🏆 Competitive Esports", value="Represent Orbital in Rainbow Six Siege or Counter-Strike 2. Contact staff for competitive roster opportunities.", inline=False)
+    embed.add_field(name="📡 Stay Connected", value=f"Follow {mention('announcements')}, team updates, and creator content.", inline=False)
+    embed.set_footer(text="ORBITAL ESPORTS • Community | Competition | Excellence")
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.followup.send(f"Welcome alert posted in {target.mention}.", ephemeral=True)
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
