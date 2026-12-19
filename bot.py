@@ -1,0 +1,232 @@
+import logging
+import os
+from datetime import timedelta
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from config import ACCENT_COLOR, DEFAULT_ROLE, LAYOUT, ROLES, STAFF_ROLES
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("orbital-command")
+
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+
+def role_named(guild: discord.Guild, name: str):
+    return discord.utils.get(guild.roles, name=name)
+
+
+def channel_named(guild: discord.Guild, name: str):
+    return discord.utils.get(guild.channels, name=name)
+
+
+def staff_only(interaction: discord.Interaction) -> bool:
+    member = interaction.user
+    return isinstance(member, discord.Member) and (
+        member.guild_permissions.administrator
+        or any(role.name in STAFF_ROLES for role in member.roles)
+    )
+
+
+class OrbitalCommand(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
+
+    async def setup_hook(self):
+        guild_id = os.getenv("DISCORD_GUILD_ID")
+        if guild_id:
+            guild = discord.Object(id=int(guild_id))
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Synced %s commands to guild %s", len(synced), guild_id)
+        else:
+            synced = await self.tree.sync()
+            log.info("Synced %s global commands", len(synced))
+
+
+bot = OrbitalCommand()
+
+
+@bot.event
+async def on_ready():
+    log.info("Orbital Command ready as %s", bot.user)
+    await bot.change_presence(activity=discord.Game(name="over OEC"))
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    default = role_named(member.guild, DEFAULT_ROLE)
+    if default:
+        try:
+            await member.add_roles(default, reason="Orbital Command default role")
+        except discord.Forbidden:
+            log.warning("Could not assign default role in %s", member.guild.id)
+    target = channel_named(member.guild, "welcome")
+    if isinstance(target, discord.TextChannel):
+        embed = discord.Embed(
+            title="Welcome to OEC",
+            description=f"Welcome {member.mention}! Read the rules and introduce yourself.",
+            color=ACCENT_COLOR,
+        )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        await target.send(embed=embed)
+    await send_log(member.guild, "join-leave-logs", f"📥 {member} joined (`{member.id}`).")
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    await send_log(member.guild, "join-leave-logs", f"📤 {member} left (`{member.id}`).")
+
+
+async def send_log(guild: discord.Guild, channel_name: str, message: str):
+    target = channel_named(guild, channel_name)
+    if isinstance(target, discord.TextChannel):
+        await target.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def require_staff(interaction: discord.Interaction) -> bool:
+    if staff_only(interaction):
+        return True
+    await interaction.response.send_message("This command is restricted to OEC staff.", ephemeral=True)
+    return False
+
+
+@bot.tree.command(name="setup", description="Create or repair the OEC roles and channel layout")
+@app_commands.default_permissions(administrator=True)
+async def setup_server(interaction: discord.Interaction):
+    if not interaction.guild or not await require_staff(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    created_roles = []
+    created_channels = []
+
+    for name, color, staff in reversed(ROLES):
+        if role_named(guild, name):
+            continue
+        permissions = discord.Permissions.none()
+        if staff:
+            permissions.update(
+                view_audit_log=True,
+                manage_messages=True,
+                moderate_members=True,
+                kick_members=True,
+            )
+        await guild.create_role(
+            name=name,
+            colour=discord.Colour(color),
+            permissions=permissions,
+            reason=f"Orbital Command setup by {interaction.user}",
+        )
+        created_roles.append(name)
+
+    staff_roles = [r for r in guild.roles if r.name in STAFF_ROLES]
+    for category_name, channels in LAYOUT:
+        category = discord.utils.get(guild.categories, name=category_name)
+        if category is None:
+            overwrites = None
+            if category_name == "OEC STAFF":
+                overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
+                for role in staff_roles:
+                    overwrites[role] = discord.PermissionOverwrite(view_channel=True)
+            category = await guild.create_category(category_name, overwrites=overwrites, reason="Orbital Command setup")
+            created_channels.append(category_name)
+        for name, kind in channels:
+            if channel_named(guild, name):
+                continue
+            if kind == "voice":
+                await guild.create_voice_channel(name, category=category, reason="Orbital Command setup")
+            else:
+                await guild.create_text_channel(name, category=category, reason="Orbital Command setup")
+            created_channels.append(name)
+
+    await interaction.followup.send(
+        f"Setup complete. Created **{len(created_roles)}** roles and **{len(created_channels)}** categories/channels. "
+        "Existing items were left in place.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="server_status", description="Show Orbital Command and server health")
+async def server_status(interaction: discord.Interaction):
+    guild = interaction.guild
+    if not guild:
+        return await interaction.response.send_message("Use this inside the OEC server.", ephemeral=True)
+    latency = round(bot.latency * 1000)
+    embed = discord.Embed(title="Orbital Command Status", color=ACCENT_COLOR)
+    embed.add_field(name="Latency", value=f"{latency} ms")
+    embed.add_field(name="Members", value=str(guild.member_count))
+    embed.add_field(name="Managed roles", value=f"{sum(role_named(guild, r[0]) is not None for r in ROLES)}/{len(ROLES)}")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="permissions_audit", description="Check managed roles and risky permissions")
+async def permissions_audit(interaction: discord.Interaction):
+    if not interaction.guild or not await require_staff(interaction):
+        return
+    guild = interaction.guild
+    missing = [name for name, _, _ in ROLES if not role_named(guild, name)]
+    risky = [
+        role.name for role in guild.roles
+        if role != guild.default_role and role.permissions.administrator and role.name not in {"OEC Owner"}
+    ]
+    lines = [
+        f"Missing managed roles: {', '.join(missing) if missing else 'none'}",
+        f"Unexpected administrator roles: {', '.join(risky) if risky else 'none'}",
+        "Excluded roles Partner/Veteran: not managed by Orbital Command",
+    ]
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="warn", description="Record a staff warning for a member")
+@app_commands.describe(member="Member to warn", reason="Reason for the warning")
+async def warn(interaction: discord.Interaction, member: discord.Member, reason: str):
+    if not interaction.guild or not await require_staff(interaction):
+        return
+    await send_log(interaction.guild, "mod-logs", f"⚠️ {member.mention} warned by {interaction.user.mention}: {reason}")
+    await interaction.response.send_message(f"Warning recorded for {member.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="timeout", description="Temporarily timeout a member")
+@app_commands.describe(member="Member to timeout", minutes="Duration from 1 to 10080 minutes", reason="Reason")
+async def timeout_member(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 10080], reason: str):
+    if not interaction.guild or not await require_staff(interaction):
+        return
+    try:
+        await member.timeout(timedelta(minutes=minutes), reason=f"{interaction.user}: {reason}")
+    except discord.Forbidden:
+        return await interaction.response.send_message("I cannot timeout that member. Check my role position and permissions.", ephemeral=True)
+    await send_log(interaction.guild, "mod-logs", f"⏳ {member.mention} timed out for {minutes}m by {interaction.user.mention}: {reason}")
+    await interaction.response.send_message(f"Timed out {member.mention} for {minutes} minutes.", ephemeral=True)
+
+
+@bot.tree.command(name="purge", description="Delete recent messages from this channel")
+async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
+    if not interaction.guild or not await require_staff(interaction):
+        return
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=amount)
+    await interaction.followup.send(f"Deleted {len(deleted)} messages.", ephemeral=True)
+
+
+@bot.tree.error
+async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    log.exception("Application command failed", exc_info=error)
+    message = "That command failed. Check Orbital Command's role position and permissions."
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+token = os.getenv("DISCORD_TOKEN")
+if not token:
+    raise RuntimeError("DISCORD_TOKEN is required")
+bot.run(token)
+
