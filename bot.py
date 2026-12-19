@@ -226,6 +226,7 @@ OEC_ROLE_MIGRATION = {
     "Owner": "OEC Owner",
     "Admin": "OEC Executive",
     "Community": "Community Member",
+    "R6 Comp": "R6 Team",
 }
 
 
