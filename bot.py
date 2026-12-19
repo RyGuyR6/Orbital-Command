@@ -309,7 +309,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
     if len(keep) != len(layout_names) or {c.name for c in categories if c.id in keep} != layout_names:
         return await interaction.followup.send("Expected exactly one of each new OEC category. Check the layout first.", ephemeral=True)
     # The private team categories are optional until setup_team_channels has run.
-    keep.update(c.id for c in categories if c.name in TEAM_CATEGORIES.values())
+    keep.update(c.id for c in categories if c.name in TEAM_CATEGORIES.values() or c.name == "OEC COMPETITIVE")
     archives = [c for c in categories if c.name.startswith("OEC LEGACY ARCHIVE ")]
     archived = {c.id for c in archives}
     candidates = [
@@ -358,7 +358,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
 TEAM_CATEGORIES = {"R6": "OEC R6 TEAM", "CS2": "OEC CS2 TEAM"}
 
 
-@bot.tree.command(name="setup_team_channels", description="Create private team categories and move existing OEC team channels")
+@bot.tree.command(name="setup_team_channels", description="Set up complete private team categories and retire shared competitive channels")
 @app_commands.default_permissions(administrator=True)
 async def setup_team_channels(interaction: discord.Interaction):
     guild = interaction.guild
@@ -370,13 +370,15 @@ async def setup_team_channels(interaction: discord.Interaction):
         return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles.", ephemeral=True)
 
     shared = [c for c in guild.categories if c.name == "OEC COMPETITIVE"]
-    if len(shared) != 1:
-        return await interaction.followup.send("Expected exactly one OEC COMPETITIVE category.", ephemeral=True)
+    if len(shared) > 1:
+        return await interaction.followup.send("Resolve duplicate OEC COMPETITIVE categories before migration.", ephemeral=True)
+    legacy = shared[0] if shared else None
     roles = await guild.fetch_roles()
     plans = []
+    migrating_ids = set()
     for label, category_name in TEAM_CATEGORIES.items():
-        matches = [r for r in roles if r.name == f"{label} Team" and not r.managed]
-        if len(matches) != 1 or sum(r.name == f"{label} Team" for r in roles) != 1:
+        matches = [r for r in roles if r.name == f"{label} Team"]
+        if len(matches) != 1 or matches[0].managed:
             return await interaction.followup.send(f"Expected exactly one {label} Team role.", ephemeral=True)
         role = matches[0]
         categories = [c for c in guild.categories if c.name == category_name]
@@ -388,17 +390,35 @@ async def setup_team_channels(interaction: discord.Interaction):
             role: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, connect=True, speak=True),
             me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, manage_roles=True),
         }
-        specs = ((f"{label.lower()}-scrims", discord.TextChannel), (f"{label} Team Voice", discord.VoiceChannel))
+        # Shared history is never assigned to just one roster. Only already team-specific
+        # channels are moved; both rosters get fresh versions of the shared channels.
+        team_specific = {f"{label.lower()}-scrims", f"{label} Team Voice"}
+        specs = (
+            ("team-updates", discord.TextChannel),
+            ("scrim-scheduling", discord.TextChannel),
+            ("match-results", discord.TextChannel),
+            (f"{label.lower()}-scrims", discord.TextChannel),
+            (f"{label} Team Voice", discord.VoiceChannel),
+        )
         expected = {name for name, _ in specs}
         if destination and any(ch.name not in expected and not ch.permissions_synced for ch in destination.channels):
             return await interaction.followup.send(f"{category_name} has additional channels with custom permissions. Review them before running setup.", ephemeral=True)
         operations = []
         for name, kind in specs:
-            found = [ch for ch in shared[0].channels + (destination.channels if destination else []) if ch.name == name]
+            candidates = list(destination.channels) if destination else []
+            if legacy and name in team_specific:
+                candidates += legacy.channels
+            found = [ch for ch in candidates if ch.name == name]
             if len(found) > 1 or (found and not isinstance(found[0], kind)):
-                return await interaction.followup.send(f"Resolve duplicate or mismatched channels named {name}.", ephemeral=True)
+                return await interaction.followup.send(f"Resolve duplicate or mismatched channels named {name} in {category_name}.", ephemeral=True)
+            if found and legacy and found[0].category_id == legacy.id:
+                migrating_ids.add(found[0].id)
             operations.append((name, kind, found[0] if found else None))
         plans.append((category_name, destination, overwrites, operations))
+
+    archive_children = [ch for ch in legacy.channels if ch.id not in migrating_ids] if legacy else []
+    if any(not isinstance(ch, (discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel)) for ch in archive_children):
+        return await interaction.followup.send("The shared category contains unsupported channel types. Review them manually before migration.", ephemeral=True)
 
     finished = []
     try:
@@ -415,10 +435,32 @@ async def setup_team_channels(interaction: discord.Interaction):
                     await guild.create_text_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
                 else:
                     await guild.create_voice_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
-                finished.append(name)
+                finished.append(f"{category_name}/{name}")
+
+        if legacy is not None:
+            archive_overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False, send_messages=False, send_messages_in_threads=False, connect=False),
+                me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, manage_roles=True),
+            }
+            # Secure all remaining shared channels before renaming their category.
+            for channel in archive_children:
+                await channel.edit(overwrites=archive_overwrites, reason="Retire shared OEC competitive channel without deleting history")
+            archive_name = "OEC LEGACY ARCHIVE COMPETITIVE"
+            used = {c.name for c in guild.categories if c.id != legacy.id}
+            suffix = 2
+            while archive_name in used:
+                archive_name = f"OEC LEGACY ARCHIVE COMPETITIVE {suffix}"
+                suffix += 1
+            await legacy.edit(name=archive_name, overwrites=archive_overwrites, reason="Retire shared OEC competitive category")
     except discord.HTTPException as error:
-        return await interaction.followup.send(f"Setup stopped (Discord code {error.code}). Completed {len(finished)} of 4 team channels. Rerun after correcting permissions.", ephemeral=True)
-    await interaction.followup.send("Private R6 and CS2 categories configured. Existing team channels moved without deleting messages: " + ", ".join(finished), ephemeral=True)
+        return await interaction.followup.send(f"Setup stopped (Discord code {error.code}). Completed {len(finished)} of 10 team channels. Rerun after correcting permissions. No channels were deleted.", ephemeral=True)
+
+    await interaction.followup.send(
+        f"Both private team categories are ready ({len(finished)} channels). "
+        + (f"Retired {len(archive_children)} shared channels to a hidden competitive archive. " if legacy else "No active shared competitive category remains. ")
+        + "Existing team and shared message histories were preserved.",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="setup_archive_access", description="Grant OEC owners and executives read access to archived channels")
