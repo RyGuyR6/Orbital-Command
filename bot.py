@@ -29,9 +29,12 @@ CATEGORY_THEME = {
     "OEC CS2 TEAM": "🔵・CS2 DIVISION",
     "OEC CONTENT": "📺・BROADCAST STATION",
     "OEC STAFF": "🔒・COMMAND DECK",
+    "OEC SUPPORT TICKETS": "🎫・SUPPORT BAY",
+    "OEC SUPPORT ARCHIVE": "📁・SUPPORT ARCHIVE",
 }
 CHANNEL_THEME = {
     "welcome": "👋・welcome",
+    "support": "📨・support",
     "rules": "📜・rules",
     "announcements": "📡・announcements",
     "roles": "🎖️・roles",
@@ -1510,6 +1513,9 @@ from server_backups import register_backups
 
 backup_layout = dict(LAYOUT)
 backup_layout.pop("OEC COMPETITIVE", None)
+backup_layout["START HERE"] += (("support", "text"),)
+backup_layout["OEC SUPPORT TICKETS"] = ()
+backup_layout["OEC SUPPORT ARCHIVE"] = ()
 backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
 backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
 for label, category_name in TEAM_CATEGORIES.items():
@@ -1526,6 +1532,10 @@ register_security(bot, LOBBY_GUILD, STAFF_ROLES, channel_named)
 
 from competitive import register_competitive
 register_competitive(bot, LOBBY_GUILD, TEAM_CATEGORIES, category_key, channel_key)
+
+
+from tickets import register_tickets
+register_tickets(bot, LOBBY_GUILD, STAFF_ROLES, category_key, channel_key, raw_team_channel_inventory)
 
 
 token = os.getenv("DISCORD_TOKEN")
