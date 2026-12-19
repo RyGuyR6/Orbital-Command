@@ -930,7 +930,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             await team_roster_remove.callback(interaction,self.menu.team,self.member,self.reason.value)
 
     class RosterActionView(discord.ui.View):
-        def __init__(self,team,owner,action):
+        def __init__(self,team,owner,action,guild):
             super().__init__(timeout=300)
             self.team=team
             self.owner=owner
@@ -938,6 +938,23 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             self.member=None
             self.position=None
             self.committed=False
+            self.roster=[]
+            self.page=0
+            if action!="add":
+                role=unique_role(guild,f"{team} Team")
+                self.roster=sorted((m for m in role.members if not m.bot),key=lambda m:(m.display_name.casefold(),m.id)) if role else []
+                self.remove_item(self.pick_member)
+                self.member_select=discord.ui.Select(placeholder="Choose an existing roster member",row=0,min_values=1,max_values=1,
+                    options=[discord.SelectOption(label="Loading roster",value="0")])
+                self.member_select.callback=self.pick_existing
+                self.add_item(self.member_select)
+                self.load_roster_page()
+                if len(self.roster)<=25:
+                    self.remove_item(self.previous_page)
+                    self.remove_item(self.next_page)
+            else:
+                self.remove_item(self.previous_page)
+                self.remove_item(self.next_page)
             if action=="remove":
                 self.remove_item(self.pick_position)
                 self.confirm.label="Confirm removal"
@@ -952,12 +969,52 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 return await deny(interaction,"This roster action was already submitted. Open Team Roster to start another.")
             return True
 
+        def load_roster_page(self):
+            members=self.roster[self.page*25:(self.page+1)*25]
+            self.member_select.options=[discord.SelectOption(label=(m.display_name or m.name)[:100],value=str(m.id),
+                description=f"Current: {effective_position(m,self.team).title()}",default=self.member is not None and m.id==self.member.id) for m in members]
+            self.previous_page.disabled=self.page==0
+            self.next_page.disabled=(self.page+1)*25>=len(self.roster)
+
+        async def pick_existing(self,interaction):
+            member_id=int(self.member_select.values[0])
+            candidate=next((m for m in self.roster[self.page*25:(self.page+1)*25] if m.id==member_id),None)
+            member=interaction.guild.get_member(member_id)
+            if not candidate or not member or not on_roster(member,self.team):
+                return await deny(interaction,"That member is no longer on this roster. Open Team Roster again.")
+            self.member=member
+            self.position=None
+            if self.action!="remove":
+                for option in self.pick_position.options:
+                    option.default=False
+            self.load_roster_page()
+            await interaction.response.edit_message(content=self.summary(),view=self,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Previous",style=discord.ButtonStyle.secondary,disabled=True,row=3)
+        async def previous_page(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if self.page>0:
+                self.page-=1
+                self.load_roster_page()
+            await interaction.response.edit_message(content=self.summary(),view=self,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Next",style=discord.ButtonStyle.secondary,row=3)
+        async def next_page(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if (self.page+1)*25<len(self.roster):
+                self.page+=1
+                self.load_roster_page()
+            await interaction.response.edit_message(content=self.summary(),view=self,allowed_mentions=mentions)
+
         def summary(self):
             action={"add":"Add member","set":"Change position","remove":"Remove member"}[self.action]
             member=f"<@{self.member.id}>" if self.member else "Not selected"
             details=f"**{self.team} | {action}**\nMember: {member}"
+            if self.action!="add":
+                if self.member:
+                    details+=f"\nCurrent position: **{effective_position(self.member,self.team).title()}**"
+                if len(self.roster)>25:
+                    details+=f"\nRoster page {self.page+1} of {(len(self.roster)+24)//25}"
             if self.action!="remove":
-                details+=f"\nPosition: {self.position.title() if self.position else 'Not selected'}"
+                details+=f"\n{'New position' if self.action=='set' else 'Position'}: {self.position.title() if self.position else 'Not selected'}"
             else:
                 details+="\nOnly this team's Discord role is removed. Other roles and match history stay intact."
             if self.action=="add":
@@ -1006,6 +1063,14 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             await interaction.response.edit_message(content="Roster action cancelled. No changes made.",view=None)
             self.stop()
 
+        async def on_error(self,interaction:discord.Interaction,error:Exception,item:discord.ui.Item):
+            log.error("Roster action failed: team=%s action=%s",self.team,self.action,exc_info=(type(error),error,error.__traceback__))
+            message="Roster action could not be completed. Open Team Roster and refresh before trying again."
+            if interaction.response.is_done():
+                await interaction.followup.send(message,ephemeral=True)
+            else:
+                await interaction.response.send_message(message,ephemeral=True)
+
     class RosterManagementView(discord.ui.View):
         def __init__(self,team,owner):
             super().__init__(timeout=600)
@@ -1016,7 +1081,11 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             return await roster_button_access(interaction,self.team,self.owner)
 
         async def open_action(self,interaction,action):
-            menu=RosterActionView(self.team,self.owner,action)
+            if action!="add":
+                role=unique_role(interaction.guild,f"{self.team} Team")
+                if not role or not any(not m.bot for m in role.members):
+                    return await deny(interaction,"No existing members found on this team roster.")
+            menu=RosterActionView(self.team,self.owner,action,interaction.guild)
             await interaction.response.send_message(menu.summary(),view=menu,ephemeral=True,allowed_mentions=mentions)
 
         @discord.ui.button(label="Add Member",emoji="➕",style=discord.ButtonStyle.success,row=0)
