@@ -1592,6 +1592,10 @@ from staff_dashboard import register_dashboard
 register_dashboard(bot, LOBBY_GUILD, STAFF_ROLES, category_key, channel_key, raw_team_channel_inventory)
 
 
+from final_permissions_audit import register_final_audit
+register_final_audit(bot, LOBBY_GUILD, STAFF_ROLES, GAME_ROLE_NAMES, category_key, channel_key)
+
+
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is required")
