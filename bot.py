@@ -480,6 +480,35 @@ async def setup_oec_admins(interaction: discord.Interaction):
     await interaction.followup.send("Administrator is enabled for OEC Owner and OEC Executive.", ephemeral=True)
 
 
+@bot.tree.command(name="audit_bot_access", description="Review which Discord roles grant administrator access to bots")
+@app_commands.default_permissions(administrator=True)
+async def audit_bot_access(interaction: discord.Interaction):
+    from io import BytesIO
+
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    roles = await guild.fetch_roles()
+    admin_ids = {role.id for role in roles if role.permissions.administrator}
+    shared_ids = {role.id for role in roles if role.name == "Bots"}
+    report = ["OEC bot access audit", "", "Bots role holders and bot accounts with Administrator:"]
+    count = 0
+    async for member in guild.fetch_members(limit=None):
+        sources = [role for role in member.roles if role.id in admin_ids]
+        shared = any(role.id in shared_ids for role in member.roles)
+        if not shared and not (member.bot and sources) and member.id != bot.user.id:
+            continue
+        admin_roles = ", ".join(f"{role.name} ({role.id})" for role in sources) or "none"
+        report.append(f"{member.name} ({member.id}) | {'bot' if member.bot else 'human'} | Bots role: {shared} | Administrator roles: {admin_roles}")
+        count += 1
+    await interaction.followup.send(
+        f"Reviewed {count} relevant accounts.",
+        file=discord.File(BytesIO("\\n".join(report).encode()), filename="oec-bot-access-audit.txt"),
+        ephemeral=True,
+    )
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
