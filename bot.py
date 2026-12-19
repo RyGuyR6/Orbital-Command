@@ -308,6 +308,8 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
     keep = {c.id for c in categories if c.name in layout_names}
     if len(keep) != len(layout_names) or {c.name for c in categories if c.id in keep} != layout_names:
         return await interaction.followup.send("Expected exactly one of each new OEC category. Check the layout first.", ephemeral=True)
+    # The private team categories are optional until setup_team_channels has run.
+    keep.update(c.id for c in categories if c.name in TEAM_CATEGORIES.values())
     archives = [c for c in categories if c.name.startswith("OEC LEGACY ARCHIVE ")]
     archived = {c.id for c in archives}
     candidates = [
@@ -353,7 +355,10 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
     )
 
 
-@bot.tree.command(name="setup_team_channels", description="Create or secure the private OEC team channels")
+TEAM_CATEGORIES = {"R6": "OEC R6 TEAM", "CS2": "OEC CS2 TEAM"}
+
+
+@bot.tree.command(name="setup_team_channels", description="Create private team categories and move existing OEC team channels")
 @app_commands.default_permissions(administrator=True)
 async def setup_team_channels(interaction: discord.Interaction):
     guild = interaction.guild
@@ -364,46 +369,56 @@ async def setup_team_channels(interaction: discord.Interaction):
     if me is None or not (me.guild_permissions.manage_channels and me.guild_permissions.manage_roles):
         return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles.", ephemeral=True)
 
-    categories = [category for category in guild.categories if category.name == "OEC COMPETITIVE"]
-    roles = await guild.fetch_roles()
-    teams = []
-    for label in ("R6", "CS2"):
-        matches = [role for role in roles if role.name == f"{label} Team"]
-        if len(matches) != 1:
-            return await interaction.followup.send(f"Expected exactly one {label} Team role.", ephemeral=True)
-        teams.append((label, matches[0]))
-    if len(categories) != 1:
+    shared = [c for c in guild.categories if c.name == "OEC COMPETITIVE"]
+    if len(shared) != 1:
         return await interaction.followup.send("Expected exactly one OEC COMPETITIVE category.", ephemeral=True)
-    category = categories[0]
-    operations = []
-    for label, role in teams:
+    roles = await guild.fetch_roles()
+    plans = []
+    for label, category_name in TEAM_CATEGORIES.items():
+        matches = [r for r in roles if r.name == f"{label} Team" and not r.managed]
+        if len(matches) != 1 or sum(r.name == f"{label} Team" for r in roles) != 1:
+            return await interaction.followup.send(f"Expected exactly one {label} Team role.", ephemeral=True)
+        role = matches[0]
+        categories = [c for c in guild.categories if c.name == category_name]
+        if len(categories) > 1:
+            return await interaction.followup.send(f"Resolve duplicate categories named {category_name}.", ephemeral=True)
+        destination = categories[0] if categories else None
         overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.default_role: discord.PermissionOverwrite(view_channel=False, connect=False),
             role: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, connect=True, speak=True),
             me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, manage_roles=True),
         }
-        for name, kind in ((f"{label.lower()}-scrims", discord.TextChannel), (f"{label} Team Voice", discord.VoiceChannel)):
-            matches = [channel for channel in category.channels if channel.name == name]
-            if len(matches) > 1 or (matches and not isinstance(matches[0], kind)):
-                return await interaction.followup.send(f"Resolve the duplicate or mismatched channel named {name}.", ephemeral=True)
-            operations.append((name, kind, matches[0] if matches else None, overwrites))
+        specs = ((f"{label.lower()}-scrims", discord.TextChannel), (f"{label} Team Voice", discord.VoiceChannel))
+        expected = {name for name, _ in specs}
+        if destination and any(ch.name not in expected and not ch.permissions_synced for ch in destination.channels):
+            return await interaction.followup.send(f"{category_name} has additional channels with custom permissions. Review them before running setup.", ephemeral=True)
+        operations = []
+        for name, kind in specs:
+            found = [ch for ch in shared[0].channels + (destination.channels if destination else []) if ch.name == name]
+            if len(found) > 1 or (found and not isinstance(found[0], kind)):
+                return await interaction.followup.send(f"Resolve duplicate or mismatched channels named {name}.", ephemeral=True)
+            operations.append((name, kind, found[0] if found else None))
+        plans.append((category_name, destination, overwrites, operations))
 
     finished = []
-    for name, kind, channel, overwrites in operations:
-        try:
-            if channel is not None:
-                await channel.edit(overwrites=overwrites, reason="OEC private team channels")
-            elif kind is discord.TextChannel:
-                await guild.create_text_channel(name, category=category, overwrites=overwrites, reason="OEC private team channels")
-            else:
-                await guild.create_voice_channel(name, category=category, overwrites=overwrites, reason="OEC private team channels")
-        except discord.HTTPException as error:
-            return await interaction.followup.send(
-                f"Stopped at {name} (Discord code {error.code}). Completed {len(finished)} of {len(operations)} channels.",
-                ephemeral=True,
-            )
-        finished.append(name)
-    await interaction.followup.send("Team channels configured: " + ", ".join(finished), ephemeral=True)
+    try:
+        for category_name, destination, overwrites, operations in plans:
+            if destination is None:
+                destination = await guild.create_category(category_name, overwrites=overwrites, reason="OEC private team category")
+            elif destination.overwrites != overwrites:
+                destination = await destination.edit(overwrites=overwrites, reason="OEC private team category")
+            for name, kind, channel in operations:
+                if channel is not None:
+                    if channel.category_id != destination.id or channel.overwrites != overwrites:
+                        await channel.edit(category=destination, overwrites=overwrites, reason="Move OEC team channel into private team category")
+                elif kind is discord.TextChannel:
+                    await guild.create_text_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
+                else:
+                    await guild.create_voice_channel(name, category=destination, overwrites=overwrites, reason="OEC private team channel")
+                finished.append(name)
+    except discord.HTTPException as error:
+        return await interaction.followup.send(f"Setup stopped (Discord code {error.code}). Completed {len(finished)} of 4 team channels. Rerun after correcting permissions.", ephemeral=True)
+    await interaction.followup.send("Private R6 and CS2 categories configured. Existing team channels moved without deleting messages: " + ", ".join(finished), ephemeral=True)
 
 
 @bot.tree.command(name="setup_archive_access", description="Grant OEC owners and executives read access to archived channels")
