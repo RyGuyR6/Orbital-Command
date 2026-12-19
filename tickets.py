@@ -275,15 +275,20 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
         rows=read("SELECT * FROM tickets WHERE guild=? AND channel=?",(guild_id,interaction.channel_id))
         return rows[0] if rows else None
 
-    async def review_access(interaction):
+    async def review_access(interaction, *, allow_support_self_close=False):
         ticket=current_ticket(interaction)
-        if not ticket or not is_staff(interaction.user):
-            await deny(interaction,"Only OEC staff can manage a recorded ticket from inside its channel.")
+        if not ticket:
+            await deny(interaction,"Manage a recorded ticket from inside its channel.")
+            return None
+        own_ticket=interaction.user.id==ticket["opener"]
+        self_close=allow_support_self_close and own_ticket and ticket["kind"]=="support"
+        if not self_close and not is_staff(interaction.user):
+            await deny(interaction,"Only OEC staff can manage this ticket. Members can close their own general support tickets.")
             return None
         if ticket["status"]!="open":
             await deny(interaction,"This ticket is already closed or unavailable.")
             return None
-        if interaction.user.id==ticket["opener"]:
+        if own_ticket and not self_close:
             await deny(interaction,"A different staff member must review your own ticket.")
             return None
         if not allowed_private(interaction.channel,ticket["opener"]):
@@ -299,7 +304,7 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             self.add_item(self.reason)
 
         async def on_submit(self,interaction:discord.Interaction):
-            ticket=await review_access(interaction)
+            ticket=await review_access(interaction,allow_support_self_close=self.status=="closed")
             if not ticket:
                 return
             await resolve_ticket(interaction,ticket,self.status,self.reason.value.strip())
@@ -333,7 +338,7 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
 
         @discord.ui.button(label="Close",style=discord.ButtonStyle.secondary,custom_id="oec:ticket:close")
         async def close(self,interaction:discord.Interaction,button:discord.ui.Button):
-            if await review_access(interaction):
+            if await review_access(interaction,allow_support_self_close=True):
                 await interaction.response.send_modal(ResolutionModal("closed"))
 
     async def create_ticket(interaction,kind,title,submission):
@@ -366,7 +371,7 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             # Discord embed field maximum is 1024; preserve full form in consecutive fields.
             for i in range(0,len(submission),900):
                 embed.add_field(name="Submission" if i==0 else "Submission continued",value=submission[i:i+900],inline=False)
-            embed.set_footer(text="Private ticket • Staff controls below • No team role is automatically assigned")
+            embed.set_footer(text="Private ticket • Staff can claim • You can close your own support ticket" if kind=="support" else "Private ticket • Staff controls below • No team role is automatically assigned")
             try:
                 await channel.send(embed=embed,view=TicketPanel(application=kind!="support"),allowed_mentions=mentions)
             except discord.HTTPException:
@@ -458,7 +463,7 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
                 await channel.send(embed=embed,allowed_mentions=mentions)
             except discord.HTTPException:
                 pass
-            await interaction.followup.send(f"Ticket #{ticket['id']} {status}. Applicant chat locked. "+("Transcript saved." if transcript else "Transcript unavailable; use /ticket_transcript to retry."),ephemeral=True)
+            await interaction.followup.send(f"Ticket #{ticket['id']} {status}. Ticket locked for regular members. "+("Transcript saved." if transcript else "Transcript unavailable; ask staff to retry with /ticket_transcript."),ephemeral=True)
 
     @bot.tree.command(name="setup_support",description="Create the OEC support panel and private ticket and archive categories")
     @app_commands.default_permissions(administrator=True)
@@ -532,7 +537,7 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
 
     @bot.tree.command(name="ticket_close",description="Close and archive the current ticket with a transcript")
     async def ticket_close(interaction:discord.Interaction,reason:str):
-        ticket=await review_access(interaction)
+        ticket=await review_access(interaction,allow_support_self_close=True)
         if ticket:
             await resolve_ticket(interaction,ticket,"closed",reason.strip()[:500])
 
