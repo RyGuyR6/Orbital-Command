@@ -562,3 +562,37 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         await interaction.response.defer(ephemeral=True)
         await channel.send(embed=embed,allowed_mentions=mentions)
         await interaction.followup.send(f"Posted the scoreboard guide in {channel.mention}.",ephemeral=True,allowed_mentions=mentions)
+
+    @bot.tree.command(name="post_scoreboard_alert",description="Announce upcoming AI scoreboard tracking, costs and pending owner approval")
+    @app_commands.default_permissions(administrator=True)
+    async def post_scoreboard_alert(interaction:discord.Interaction,channel:discord.TextChannel=None):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can post this announcement.")
+        if get_mode(connect,guild_id)!="off":
+            return await deny(interaction,"Recognition is already enabled. This pending-approval announcement would be inaccurate.")
+        if channel is None:
+            categories=[cat for cat in interaction.guild.categories if category_key(cat.name)=="START HERE"]
+            matches=[ch for ch in categories[0].text_channels if channel_key(ch.name)=="announcements"] if len(categories)==1 else []
+            if len(matches)!=1:
+                return await deny(interaction,"Choose the announcement channel explicitly; the default was not uniquely identified.")
+            channel=matches[0]
+        if channel.guild.id!=guild_id or not interaction.guild.me:
+            return await deny(interaction,"Choose an OEC text channel.")
+        perms=channel.permissions_for(interaction.guild.me)
+        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+            return await deny(interaction,"Orbital Command needs View Channel, Send Messages and Embed Links in the selected channel.")
+        embed=discord.Embed(
+            title="🛰️ INCOMING TRANSMISSION | AI Scoreboard Tracker",
+            description="**COMING SOON — PENDING OWNER APPROVAL**\nA new competitive feature is ready for the R6 and CS2 divisions, but recognition is currently disabled pending approval of its monthly operating cost.",
+            color=0x4389EA,
+        )
+        embed.add_field(name="📸 What it will do",value="• Read end-of-game scoreboard screenshots\n• Extract match scores and visible player statistics\n• Track performance over time\n• Require captain verification before anything is recorded as official",inline=False)
+        embed.add_field(name="💰 Estimated additional API cost (USD)",value="• 100 screenshots/month: **~$1–$2**\n• 250 screenshots/month: **~$2–$5**\n• 600 screenshots/month: **~$5–$12**\nUsage-dependent estimate, not a fixed subscription or guaranteed spending cap. Existing hosting is excluded.",inline=False)
+        embed.add_field(name="⚠️ Activation status",value="No AI scans will run while disabled. Once approved, the feature can be enabled with a maximum of 20 scans per rolling 24 hours. Eligible screenshots are sent to OpenAI for analysis; crop unrelated information before submission.",inline=False)
+        embed.set_footer(text="Orbital Command • Competitive Operations • Awaiting owner approval")
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await channel.send(embed=embed,allowed_mentions=mentions)
+        except discord.HTTPException as error:
+            return await interaction.followup.send(f"Announcement failed (Discord code {error.code}).",ephemeral=True)
+        await interaction.followup.send(f"Coming-soon announcement posted in {channel.mention}. Recognition remains disabled.",ephemeral=True,allowed_mentions=mentions)
