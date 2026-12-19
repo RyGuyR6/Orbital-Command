@@ -1449,6 +1449,20 @@ from creator_alerts import register_creator_alerts
 register_creator_alerts(bot, channel_named, LOBBY_GUILD)
 
 
+from server_backups import register_backups
+
+backup_layout = dict(LAYOUT)
+backup_layout.pop("OEC COMPETITIVE", None)
+backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
+backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
+for label, category_name in TEAM_CATEGORIES.items():
+    backup_layout[category_name] = (
+        ("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
+        (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
+    )
+register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
+
+
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is required")
