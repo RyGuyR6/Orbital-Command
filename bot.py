@@ -105,8 +105,14 @@ async def setup_server(interaction: discord.Interaction):
     created_roles = []
     created_channels = []
 
+    legacy_player_role = None
+    if role_named(guild, "R6 Team") is None:
+        legacy_player_role = role_named(guild, "OEC Player")
+        if legacy_player_role is not None:
+            await legacy_player_role.edit(name="R6 Team", reason="OEC competitive role rename")
+
     for name, color, staff in reversed(ROLES):
-        if role_named(guild, name):
+        if role_named(guild, name) or (name == "R6 Team" and legacy_player_role is not None):
             continue
         permissions = discord.Permissions.none()
         if staff:
