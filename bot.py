@@ -43,6 +43,7 @@ class OrbitalCommand(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
+        self.add_view(GamingRolesView())
         guild_id = os.getenv("DISCORD_GUILD_ID")
         if guild_id:
             guild = discord.Object(id=int(guild_id))
@@ -599,6 +600,98 @@ async def post_relaunch(interaction: discord.Interaction):
         ("📡 Get Started", "Visit #welcome, #rules and #roles. Contact staff if you need help with your access."),
         ("💙 Thank You", "Thank you for being part of Orbital Esports. See you in the Orbit."),
     ])
+
+
+GAME_ROLE_NAMES = ("CS2", "R6", "HELLDIVERS", "Valorant", "Zomboid")
+
+def safe_game_role(guild, name):
+    matches = [r for r in guild.roles if r.name.casefold() == name.casefold()]
+    if len(matches) != 1:
+        return None
+    role = matches[0]
+    if not role.is_assignable() or role.permissions.value != 0:
+        return None
+    # Never self-assign roles with explicit channel access grants.
+    if any(any(value is True for _, value in ch.overwrites_for(role)) for ch in guild.channels):
+        return None
+    return role
+
+
+class GamingRolesView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for name in GAME_ROLE_NAMES:
+            button = discord.ui.Button(label=name, style=discord.ButtonStyle.primary, custom_id=f"oec:game:{name.lower()}")
+            async def toggle(interaction, name=name):
+                guild = interaction.guild
+                if guild is None or guild.id != 1067377543629508618 or not isinstance(interaction.user, discord.Member):
+                    return await interaction.response.send_message("Use this in OEC.", ephemeral=True)
+                role = safe_game_role(guild, name)
+                if role is None:
+                    return await interaction.response.send_message("This game role is unavailable. Contact staff.", ephemeral=True)
+                await interaction.response.defer(ephemeral=True)
+                try:
+                    if role in interaction.user.roles:
+                        await interaction.user.remove_roles(role, reason="OEC self-service game role")
+                        message = f"Removed {role.name}."
+                    else:
+                        await interaction.user.add_roles(role, reason="OEC self-service game role")
+                        message = f"Added {role.name}."
+                except discord.HTTPException:
+                    message = "Could not update your role. Contact staff."
+                await interaction.followup.send(message, ephemeral=True)
+            button.callback = toggle
+            self.add_item(button)
+
+
+@bot.tree.command(name="sync_community", description="Preview or assign Community Member to existing human members")
+@app_commands.default_permissions(administrator=True)
+async def sync_community(interaction: discord.Interaction, apply: bool = False):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    roles = [r for r in await guild.fetch_roles() if r.name == DEFAULT_ROLE]
+    if len(roles) != 1 or not roles[0].is_assignable() or roles[0].permissions.value != 0:
+        return await interaction.followup.send("Community Member must be a unique assignable role with no server-wide permissions.", ephemeral=True)
+    role = roles[0]
+    members = [m async for m in guild.fetch_members(limit=None) if not m.bot and not m.pending and role not in m.roles]
+    if not apply:
+        return await interaction.followup.send(f"{len(members)} existing human members are missing Community Member. Run /sync_community with apply True to assign it.", ephemeral=True)
+    added = failed = 0
+    for member in members:
+        try:
+            await member.add_roles(role, reason="OEC community membership sync")
+            added += 1
+        except discord.HTTPException:
+            failed += 1
+    await interaction.followup.send(f"Community Member added to {added} members; {failed} failed.", ephemeral=True)
+
+
+@bot.tree.command(name="post_game_roles", description="Publish self-service gaming role buttons")
+@app_commands.default_permissions(administrator=True)
+async def post_game_roles(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    target = channel_named(guild, "roles")
+    if not isinstance(target, discord.TextChannel):
+        return await interaction.followup.send("Live roles channel not found. Run /setup first.", ephemeral=True)
+    unavailable = []
+    for name in GAME_ROLE_NAMES:
+        if not any(r.name.casefold() == name.casefold() for r in guild.roles):
+            await guild.create_role(name=name, permissions=discord.Permissions.none(), reason="OEC gaming interest role")
+        if safe_game_role(guild, name) is None:
+            unavailable.append(name)
+    if unavailable:
+        return await interaction.followup.send("Review missing, duplicate, privileged or unassignable game roles before posting: " + ", ".join(unavailable), ephemeral=True)
+    embed = discord.Embed(title="🎮 CHOOSE YOUR GAMES", description="Select a game below to add or remove its interest role. Competitive roster and staff roles remain staff-controlled.", color=0x00AAFF)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text="ORBITAL ESPORTS • Community | Competition | Excellence")
+    await target.send(embed=embed, view=GamingRolesView())
+    await interaction.followup.send(f"Gaming role panel posted in {target.mention}.", ephemeral=True)
 
 
 @bot.tree.error
