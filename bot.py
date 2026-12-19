@@ -545,6 +545,62 @@ async def post_welcome(interaction: discord.Interaction):
     await interaction.followup.send(f"Welcome alert posted in {target.mention}.", ephemeral=True)
 
 
+async def post_oec_notice(interaction, channel_name, title, description, fields):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    target = channel_named(guild, channel_name)
+    if not isinstance(target, discord.TextChannel):
+        return await interaction.followup.send("Live channel not found. Run /setup first.", ephemeral=True)
+    embed = discord.Embed(title=title, description=description, color=0x00AAFF)
+    for name, value in fields:
+        embed.add_field(name=name, value=value, inline=False)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.set_footer(text="ORBITAL ESPORTS • Community | Competition | Excellence")
+    await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.followup.send(f"Alert posted in {target.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="post_rules", description="Publish the OEC community rules")
+@app_commands.default_permissions(administrator=True)
+async def post_rules(interaction: discord.Interaction):
+    await post_oec_notice(interaction, "rules", "🛡️ OEC COMMUNITY RULES", "**Respect the community. Respect the competition.**", [
+        ("01 • Respect Everyone", "No harassment, discrimination, threats, or targeted abuse."),
+        ("02 • Play Fair", "No cheating, exploits, or match manipulation. Practice good sportsmanship."),
+        ("03 • Keep Channels Clean", "No spam, scams, malicious links, or inappropriate content. Use the appropriate channels."),
+        ("04 • Protect Privacy", "Do not share private information without permission."),
+        ("05 • Represent OEC", "Follow Discord and game platform rules. Respect staff decisions and contact staff privately with concerns."),
+        ("⚠️ Enforcement", "Staff may issue warnings, timeouts, kicks, or bans depending on severity."),
+    ])
+
+
+@bot.tree.command(name="post_roles", description="Publish the OEC role guide")
+@app_commands.default_permissions(administrator=True)
+async def post_roles(interaction: discord.Interaction):
+    await post_oec_notice(interaction, "roles", "🎖️ OEC ROLE DIRECTORY", "**Find your place in the Orbit.**", [
+        ("🌐 Community", "**Community Member** — general community membership."),
+        ("🎮 Game Roles", "CS2, R6, HELLDIVERS, Valorant and Zomboid identify gaming interests. Contact staff for role requests."),
+        ("🏆 Competitive Rosters", "**R6 Team / CS2 Team** — competitive roster members. **Team Captain** — designated team leadership."),
+        ("🎬 Content Creator", "OEC creators and community content contributors."),
+        ("🛡️ Leadership", "**OEC Staff / Management / Executive / Owner** — community operations and leadership."),
+        ("📡 Request Access", "Contact OEC staff for role requests or roster inquiries. Competitive and staff roles require approval."),
+    ])
+
+
+@bot.tree.command(name="post_relaunch", description="Publish the OEC server relaunch announcement")
+@app_commands.default_permissions(administrator=True)
+async def post_relaunch(interaction: discord.Interaction):
+    await post_oec_notice(interaction, "announcements", "🚀 ORBITAL ESPORTS • A NEW ERA", "**Welcome to the rebuilt OEC Discord.**\nOur community has a refreshed home for gaming, competition, and content.", [
+        ("🌐 Community", "Find teammates, chat, and share your best moments."),
+        ("🏆 Competitive", "Dedicated R6 and CS2 team spaces, scrim coordination, and match updates."),
+        ("🎬 Content", "Creator discussions, content drops, and going-live updates."),
+        ("📡 Get Started", "Visit #welcome, #rules and #roles. Contact staff if you need help with your access."),
+        ("💙 Thank You", "Thank you for being part of Orbital Esports. See you in the Orbit."),
+    ])
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
