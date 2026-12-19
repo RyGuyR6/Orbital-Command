@@ -216,41 +216,39 @@ async def purge(interaction: discord.Interaction, amount: app_commands.Range[int
 
 
 
-OEC_STAFF_MIGRATION = {
-    "OEC Owner": ("deity0870", "meltaliz", "deity8407"),
-    "OEC Executive": ("player_one", "hteam99", "meltaliz", "ryguyyy97", "deity8407", "smiley9862"),
+OEC_ROLE_MIGRATION = {
+    "Owner": "OEC Owner",
+    "Admin": "OEC Executive",
+    "Community": "Community Member",
 }
 
 
-@bot.tree.command(name="migrate_staff", description="Preview or apply the reviewed OEC staff assignments")
+@bot.tree.command(name="migrate_staff", description="Preview or copy legacy OEC member role assignments")
 @app_commands.default_permissions(administrator=True)
 async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
     guild = interaction.guild
     if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
         return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    members = {}
-    async for member in guild.fetch_members(limit=None):
-        if not member.bot:
-            members[member.name.lower()] = member
+    roles = await guild.fetch_roles()
+    members = [member async for member in guild.fetch_members(limit=None) if not member.bot]
     assignments = []
     problems = []
-    for name, usernames in OEC_STAFF_MIGRATION.items():
-        roles = [role for role in guild.roles if role.name == name]
-        if len(roles) != 1 or roles[0].managed or roles[0] >= guild.me.top_role:
-            problems.append(f"{name}: expected one editable role below Orbital Command.")
+    for old_name, new_name in OEC_ROLE_MIGRATION.items():
+        sources = [role for role in roles if role.name == old_name]
+        targets = [role for role in roles if role.name == new_name]
+        if len(sources) != 1 or len(targets) != 1 or not targets[0].is_assignable():
+            problems.append(f"{old_name} → {new_name}: expected one source and one assignable target.")
             continue
-        for username in usernames:
-            member = members.get(username)
-            if member is None:
-                problems.append(f"Member not found: {username}")
-            else:
-                assignments.append((member, roles[0]))
+        source, target = sources[0], targets[0]
+        assignments.extend((member, target) for member in members if source in member.roles)
     if problems:
         return await interaction.followup.send("\n".join(problems), ephemeral=True)
     if not apply:
         lines = [f"{member.name} → {role.name}" for member, role in assignments]
-        return await interaction.followup.send("\n".join(lines), ephemeral=True)
+        from io import BytesIO
+        report = "\n".join(lines) or "No eligible members found."
+        return await interaction.followup.send(file=discord.File(BytesIO(report.encode()), filename="oec-role-migration.txt"), ephemeral=True)
     added = 0
     for member, role in assignments:
         if role in member.roles:
@@ -263,7 +261,7 @@ async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
                 ephemeral=True,
             )
         added += 1
-    await interaction.followup.send(f"Added {added} staff role assignments.", ephemeral=True)
+    await interaction.followup.send(f"Added {added} role assignments.", ephemeral=True)
 
 
 
