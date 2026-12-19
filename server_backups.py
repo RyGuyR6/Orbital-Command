@@ -54,7 +54,7 @@ def set_schedule(enabled):
 
 
 def source_databases():
-    for name, variable in (("lobbies.sqlite3", "OEC_LOBBY_DB"), ("patch_notes.sqlite3", "OEC_PATCH_DB"), ("creators.sqlite3", "OEC_CREATOR_DB")):
+    for name, variable in (("lobbies.sqlite3", "OEC_LOBBY_DB"), ("patch_notes.sqlite3", "OEC_PATCH_DB"), ("creators.sqlite3", "OEC_CREATOR_DB"), ("moderation.sqlite3", "OEC_MOD_DB")):
         p = Path(os.getenv(variable) or str(data_root() / name))
         if p.is_file():
             yield name, p
