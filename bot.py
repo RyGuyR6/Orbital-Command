@@ -388,6 +388,55 @@ async def setup_team_channels(interaction: discord.Interaction):
     await interaction.followup.send("Team channels configured: " + ", ".join(finished), ephemeral=True)
 
 
+@bot.tree.command(name="setup_archive_access", description="Grant OEC owners and executives read access to archived channels")
+@app_commands.default_permissions(administrator=True)
+async def setup_archive_access(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    roles = await guild.fetch_roles()
+    staff = []
+    for name in ("OEC Owner", "OEC Executive"):
+        matches = [role for role in roles if role.name == name]
+        if len(matches) != 1:
+            return await interaction.followup.send(f"Expected exactly one {name} role.", ephemeral=True)
+        staff.append(matches[0])
+    archives = [category for category in guild.categories if category.name.startswith("OEC LEGACY ARCHIVE ")]
+    if not archives:
+        return await interaction.followup.send("No OEC legacy archive categories found.", ephemeral=True)
+    targets = [target for category in archives for target in (
+        category, *(channel for channel in category.channels if not channel.permissions_synced)
+    )]
+    updated = 0
+    for target in targets:
+        overwrites = target.overwrites
+        everyone = target.overwrites_for(guild.default_role)
+        everyone.view_channel = False
+        overwrites[guild.default_role] = everyone
+        for role in staff:
+            overwrite = target.overwrites_for(role)
+            overwrite.update(
+                view_channel=True, read_message_history=True, send_messages=False,
+                send_messages_in_threads=False, create_public_threads=False,
+                create_private_threads=False, add_reactions=False, connect=False,
+            )
+            overwrites[role] = overwrite
+        try:
+            await target.edit(overwrites=overwrites, reason="OEC archive read access")
+        except discord.HTTPException as error:
+            return await interaction.followup.send(
+                f"Updated {updated} archive entries before stopping at {target.name} (Discord code {error.code}).",
+                ephemeral=True,
+            )
+        updated += 1
+    await interaction.followup.send(
+        f"Updated {updated} archive entries. OEC Owner and OEC Executive have read access through their role. "
+        "Use View Server As Role to check effective access.",
+        ephemeral=True,
+    )
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
