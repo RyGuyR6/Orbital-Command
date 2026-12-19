@@ -437,6 +437,38 @@ async def setup_archive_access(interaction: discord.Interaction):
     )
 
 
+@bot.tree.command(name="setup_oec_admins", description="Grant Administrator to OEC Owner and OEC Executive")
+@app_commands.default_permissions(administrator=True)
+async def setup_oec_admins(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or interaction.user.id != guild.owner_id:
+        return await interaction.response.send_message("Only the OEC server owner can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    me = guild.me
+    if me is None or not me.guild_permissions.administrator:
+        return await interaction.followup.send("Orbital Command needs Administrator to grant it to another role.", ephemeral=True)
+    roles = await guild.fetch_roles()
+    targets = []
+    for name in ("OEC Owner", "OEC Executive"):
+        matches = [role for role in roles if role.name == name]
+        if len(matches) != 1 or matches[0].managed or matches[0] >= me.top_role:
+            return await interaction.followup.send(f"Expected one editable {name} role below Orbital Command.", ephemeral=True)
+        targets.append(matches[0])
+    for role in targets:
+        permissions = role.permissions
+        if permissions.administrator:
+            continue
+        permissions.administrator = True
+        try:
+            await role.edit(permissions=permissions, reason=f"OEC Administrator transfer requested by server owner {interaction.user.id}")
+        except discord.HTTPException as error:
+            return await interaction.followup.send(
+                f"Stopped at {role.name} (Discord code {error.code}). The command can be rerun after correction.",
+                ephemeral=True,
+            )
+    await interaction.followup.send("Administrator is enabled for OEC Owner and OEC Executive.", ephemeral=True)
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
