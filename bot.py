@@ -44,6 +44,7 @@ class OrbitalCommand(commands.Bot):
 
     async def setup_hook(self):
         self.add_view(GamingRolesView())
+        self.add_view(LobbyPanel())
         guild_id = os.getenv("DISCORD_GUILD_ID")
         if guild_id:
             guild = discord.Object(id=int(guild_id))
@@ -751,6 +752,308 @@ async def normalize_game_roles(interaction: discord.Interaction, apply: bool = F
             results.append(f"{name}: failed to update")
     note = "Preview only. Verify ordinary member text and voice access before applying." if not apply else "Memberships and channel overrides were not edited. Verify ordinary member access."
     await interaction.followup.send(note + "\n" + "\n".join(results), ephemeral=True)
+
+
+
+# Temporary voice rooms: only IDs recorded at creation are eligible for cleanup.
+import asyncio
+import sqlite3
+from pathlib import Path
+from discord.ext import tasks
+
+LOBBY_GUILD = 1067377543629508618
+LOBBY_TRIGGER = "➕ Join to Create"
+LOBBY_CONTROLS = "lobby-controls"
+LOBBY_CATEGORY = "OEC COMMUNITY"
+lobby_mutex = asyncio.Lock()
+
+
+def lobby_db():
+    root = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")
+    path = Path(os.getenv("OEC_LOBBY_DB") or str(root / "lobbies.sqlite3"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE IF NOT EXISTS lobby_setup (guild INTEGER PRIMARY KEY, trigger_id INTEGER, panel_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS lobby_rooms (channel_id INTEGER PRIMARY KEY, guild INTEGER, category_id INTEGER, owner_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS lobby_locks (channel_id INTEGER PRIMARY KEY, previous_connect INTEGER)")
+    return db
+
+
+def lobby_query(sql, args=()):
+    db = lobby_db()
+    try:
+        with db:
+            return db.execute(sql, args).fetchall()
+    finally:
+        db.close()
+
+
+def lobby_record(channel):
+    if not isinstance(channel, discord.VoiceChannel) or channel.guild.id != LOBBY_GUILD:
+        return None
+    rows = lobby_query("SELECT owner_id, category_id FROM lobby_rooms WHERE channel_id=? AND guild=?", (channel.id, channel.guild.id))
+    if rows and rows[0][1] == channel.category_id:
+        return rows[0][0]
+    return None
+
+
+async def reconcile_lobby(channel):
+    owner_id = lobby_record(channel)
+    if owner_id is None:
+        return
+    if not channel.members:
+        try:
+            await channel.delete(reason="OEC temporary lobby empty")
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            log.warning("Could not delete empty lobby %s; will retry", channel.id)
+            return
+        lobby_query("DELETE FROM lobby_locks WHERE channel_id=?", (channel.id,))
+        lobby_query("DELETE FROM lobby_rooms WHERE channel_id=?", (channel.id,))
+    elif not any(m.id == owner_id for m in channel.members):
+        candidates = [m for m in channel.members if not m.bot]
+        if candidates:
+            lobby_query("UPDATE lobby_rooms SET owner_id=? WHERE channel_id=?", (candidates[0].id, channel.id))
+
+
+@tasks.loop(minutes=1)
+async def lobby_housekeeping():
+    guild = bot.get_guild(LOBBY_GUILD)
+    if guild is None or guild.unavailable or not bot.is_ready():
+        return
+    try:
+        async with lobby_mutex:
+            for (channel_id,) in lobby_query("SELECT channel_id FROM lobby_rooms WHERE guild=?", (guild.id,)):
+                channel = guild.get_channel(channel_id)
+                if channel is not None:
+                    await reconcile_lobby(channel)
+    except Exception:
+        log.exception("Temporary lobby housekeeping failed")
+
+
+@bot.listen("on_ready")
+async def start_lobby_housekeeping():
+    if not lobby_housekeeping.is_running():
+        lobby_housekeeping.start()
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.guild.id != LOBBY_GUILD or before.channel == after.channel:
+        return
+    try:
+        async with lobby_mutex:
+            if before.channel:
+                await reconcile_lobby(before.channel)
+            rows = lobby_query("SELECT trigger_id FROM lobby_setup WHERE guild=?", (member.guild.id,))
+            if not rows or after.channel is None or after.channel.id != rows[0][0] or member.bot:
+                return
+            trigger = after.channel
+            if not isinstance(trigger, discord.VoiceChannel) or trigger.category is None:
+                return
+            if trigger.category.name != LOBBY_CATEGORY or not member.voice or member.voice.channel != trigger:
+                return
+            # Retain the category's existing permissions; do not grant extra user access.
+            channel = await member.guild.create_voice_channel(
+                name=f"{member.display_name[:80]}'s Lobby",
+                category=trigger.category,
+                reason="OEC temporary voice room",
+            )
+            try:
+                lobby_query("INSERT INTO lobby_rooms VALUES (?, ?, ?, ?)", (channel.id, member.guild.id, channel.category_id, member.id))
+            except Exception:
+                await channel.delete(reason="OEC lobby registry write failed")
+                raise
+            try:
+                if member.voice and member.voice.channel == trigger:
+                    await member.move_to(channel, reason="OEC join to create")
+                else:
+                    await reconcile_lobby(channel)
+            except discord.HTTPException:
+                await reconcile_lobby(channel)
+                log.warning("Could not move member to temporary lobby")
+    except Exception:
+        log.exception("Temporary lobby voice state error")
+
+
+def owned_lobby(interaction, expected_id=None):
+    member = interaction.user
+    if interaction.guild_id != LOBBY_GUILD or not isinstance(member, discord.Member) or not member.voice:
+        return None
+    channel = member.voice.channel
+    if not channel or (expected_id is not None and channel.id != expected_id):
+        return None
+    return channel if lobby_record(channel) == member.id else None
+
+
+async def lobby_denied(interaction):
+    await interaction.response.send_message("Join a temporary OEC lobby you own to use these controls.", ephemeral=True)
+
+
+class LobbyEditModal(discord.ui.Modal):
+    def __init__(self, channel_id, action):
+        super().__init__(title="Rename lobby" if action == "rename" else "Set player limit")
+        self.channel_id = channel_id
+        self.action = action
+        self.value_input = discord.ui.TextInput(
+            label="Lobby name" if action == "rename" else "Player limit (0–99, 0 = unlimited)",
+            max_length=100 if action == "rename" else 2,
+        )
+        self.add_item(self.value_input)
+
+    async def on_submit(self, interaction):
+        async with lobby_mutex:
+            channel = owned_lobby(interaction, self.channel_id)
+            if channel is None:
+                return await lobby_denied(interaction)
+            value = self.value_input.value.strip()
+            if self.action == "rename":
+                if not value:
+                    return await interaction.response.send_message("Enter a valid name.", ephemeral=True)
+                changes = {"name": value}
+            else:
+                if not value.isascii() or not value.isdecimal() or not 0 <= int(value) <= 99:
+                    return await interaction.response.send_message("Enter a number from 0 to 99.", ephemeral=True)
+                changes = {"user_limit": int(value)}
+            await interaction.response.defer(ephemeral=True)
+            try:
+                await channel.edit(reason="OEC lobby owner control", **changes)
+            except discord.HTTPException:
+                return await interaction.followup.send("Discord rejected the change. Try again shortly.", ephemeral=True)
+            await interaction.followup.send("Lobby updated.", ephemeral=True)
+
+
+class LobbyTransfer(discord.ui.View):
+    def __init__(self, channel_id):
+        super().__init__(timeout=60)
+        self.channel_id = channel_id
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Choose a member in your lobby", min_values=1, max_values=1)
+    async def select_owner(self, interaction, select):
+        async with lobby_mutex:
+            channel = owned_lobby(interaction, self.channel_id)
+            if channel is None:
+                return await lobby_denied(interaction)
+            target = select.values[0]
+            if target.bot or target.id == interaction.user.id or not any(m.id == target.id for m in channel.members):
+                return await interaction.response.send_message("Choose another human member currently in your lobby.", ephemeral=True)
+            lobby_query("UPDATE lobby_rooms SET owner_id=? WHERE channel_id=?", (target.id, channel.id))
+            await interaction.response.edit_message(content=f"Lobby ownership transferred to {target.mention}.", view=None)
+            self.stop()
+
+
+class LobbyPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def set_locked(self, interaction, locked):
+        async with lobby_mutex:
+            channel = owned_lobby(interaction)
+            if channel is None:
+                return await lobby_denied(interaction)
+            # Refuse a lock that would be bypassed by existing explicit grants.
+            everyone = channel.guild.default_role
+            if locked and any(target != everyone and overwrite.connect is True for target, overwrite in channel.overwrites.items()):
+                return await interaction.response.send_message("This lobby has explicit connect grants; staff must review them before locking.", ephemeral=True)
+            overwrite = channel.overwrites_for(everyone)
+            saved = lobby_query("SELECT previous_connect FROM lobby_locks WHERE channel_id=?", (channel.id,))
+            if locked and saved and overwrite.connect is False:
+                return await interaction.response.send_message("Lobby is already locked.", ephemeral=True)
+            if not locked and not saved:
+                return await interaction.response.send_message("This lobby has no owner-applied lock to remove.", ephemeral=True)
+            if locked and not saved:
+                if overwrite.connect is False:
+                    return await interaction.response.send_message("Existing staff permissions prevent locking this lobby.", ephemeral=True)
+                lobby_query("INSERT INTO lobby_locks VALUES (?, ?)", (channel.id, overwrite.connect))
+            prior = saved[0][0] if saved else None
+            if not locked and overwrite.connect is not False:
+                lobby_query("DELETE FROM lobby_locks WHERE channel_id=?", (channel.id,))
+                return await interaction.response.send_message("The lobby's permissions were changed separately. No permissions were edited.", ephemeral=True)
+            overwrite.connect = False if locked else (None if prior is None else bool(prior))
+            await interaction.response.defer(ephemeral=True)
+            try:
+                await channel.set_permissions(everyone, overwrite=None if overwrite.is_empty() else overwrite, reason="OEC lobby owner control")
+            except discord.HTTPException:
+                if locked and not saved:
+                    lobby_query("DELETE FROM lobby_locks WHERE channel_id=?", (channel.id,))
+                return await interaction.followup.send("Could not change lobby access. Contact staff.", ephemeral=True)
+            if not locked:
+                lobby_query("DELETE FROM lobby_locks WHERE channel_id=?", (channel.id,))
+            await interaction.followup.send("Lobby locked to new joins (administrators can bypass)." if locked else "Lobby unlocked.", ephemeral=True)
+
+    @discord.ui.button(label="Lock", emoji="🔒", style=discord.ButtonStyle.secondary, custom_id="oec:lobby:lock")
+    async def lock_room(self, interaction, button):
+        await self.set_locked(interaction, True)
+
+    @discord.ui.button(label="Unlock", emoji="🔓", style=discord.ButtonStyle.success, custom_id="oec:lobby:unlock")
+    async def unlock_room(self, interaction, button):
+        await self.set_locked(interaction, False)
+
+    @discord.ui.button(label="Rename", emoji="✏️", style=discord.ButtonStyle.primary, custom_id="oec:lobby:rename")
+    async def rename_room(self, interaction, button):
+        channel = owned_lobby(interaction)
+        if channel is None:
+            return await lobby_denied(interaction)
+        await interaction.response.send_modal(LobbyEditModal(channel.id, "rename"))
+
+    @discord.ui.button(label="Player limit", emoji="👥", style=discord.ButtonStyle.primary, custom_id="oec:lobby:limit")
+    async def limit_room(self, interaction, button):
+        channel = owned_lobby(interaction)
+        if channel is None:
+            return await lobby_denied(interaction)
+        await interaction.response.send_modal(LobbyEditModal(channel.id, "limit"))
+
+    @discord.ui.button(label="Transfer owner", emoji="👑", style=discord.ButtonStyle.secondary, custom_id="oec:lobby:transfer")
+    async def transfer_room(self, interaction, button):
+        channel = owned_lobby(interaction)
+        if channel is None:
+            return await lobby_denied(interaction)
+        await interaction.response.send_message("Choose the new owner.", view=LobbyTransfer(channel.id), ephemeral=True)
+
+
+@bot.tree.command(name="setup_lobbies", description="Create or refresh OEC join-to-create voice and control panel")
+@app_commands.default_permissions(administrator=True)
+async def setup_lobbies(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != LOBBY_GUILD or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    async with lobby_mutex:
+        categories = [c for c in guild.categories if c.name == LOBBY_CATEGORY]
+        if len(categories) != 1:
+            return await interaction.followup.send("Expected one OEC COMMUNITY category.", ephemeral=True)
+        category = categories[0]
+        me = guild.me
+        if not me or not all(getattr(me.guild_permissions, p) for p in ("manage_channels", "manage_roles", "move_members")):
+            return await interaction.followup.send("Orbital Command needs Manage Channels, Manage Roles and Move Members.", ephemeral=True)
+        old = lobby_query("SELECT trigger_id, panel_id FROM lobby_setup WHERE guild=?", (guild.id,))
+        triggers = [c for c in category.channels if c.name == LOBBY_TRIGGER]
+        controls = [c for c in category.channels if c.name == LOBBY_CONTROLS]
+        if len(triggers) > 1 or len(controls) > 1 or (triggers and not isinstance(triggers[0], discord.VoiceChannel)) or (controls and not isinstance(controls[0], discord.TextChannel)):
+            return await interaction.followup.send("Resolve duplicate or mismatched lobby channels first.", ephemeral=True)
+        trigger = triggers[0] if triggers else await category.create_voice_channel(LOBBY_TRIGGER, reason="OEC join-to-create setup")
+        control = controls[0] if controls else await category.create_text_channel(LOBBY_CONTROLS, reason="OEC lobby controls setup")
+        lobby_query("INSERT OR REPLACE INTO lobby_setup VALUES (?, ?, ?)", (guild.id, trigger.id, old[0][1] if old else None))
+        embed = discord.Embed(title="🎙️ ORBITAL LOBBY CONTROL", description=f"Join {trigger.mention} to launch your own voice lobby. Use the buttons below while inside a lobby you own. Empty rooms are removed automatically.", color=0x00AAFF)
+        embed.add_field(name="🔒 Access", value="Lock new joins or unlock your room.", inline=False)
+        embed.add_field(name="🎛️ Customize", value="Rename your lobby, set a player limit, or transfer ownership to a member in your room.", inline=False)
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(text="ORBITAL ESPORTS • Community | Competition | Excellence")
+        message = None
+        if old and old[0][1]:
+            try:
+                candidate = await control.fetch_message(old[0][1])
+                if candidate.author.id == bot.user.id:
+                    message = await candidate.edit(embed=embed, view=LobbyPanel())
+            except discord.NotFound:
+                pass
+        if message is None:
+            message = await control.send(embed=embed, view=LobbyPanel())
+        lobby_query("UPDATE lobby_setup SET panel_id=? WHERE guild=?", (message.id, guild.id))
+        warning = "" if os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.getenv("OEC_LOBBY_DB") else " Note: mount persistent storage for the lobby registry to survive Railway redeploys."
+        await interaction.followup.send(f"Lobby system ready: {trigger.mention} and {control.mention}.{warning}", ephemeral=True)
 
 
 @bot.tree.error
