@@ -128,7 +128,7 @@ async def setup_server(interaction: discord.Interaction):
     for category_name, channels in LAYOUT:
         category = discord.utils.get(guild.categories, name=category_name)
         if category is None:
-            overwrites = None
+            overwrites = {}
             if category_name == "OEC STAFF":
                 overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
                 for role in staff_roles:
