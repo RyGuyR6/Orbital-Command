@@ -14,6 +14,7 @@ log = logging.getLogger("orbital-command")
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
+intents.moderation = True
 
 
 def role_named(guild: discord.Guild, name: str):
@@ -60,6 +61,9 @@ CHANNEL_THEME = {
     "Creator Lounge": "🔊・Creator Lounge",
     "staff-chat": "💬・staff-chat",
     "staff-dashboard": "🎛️・staff-dashboard",
+    "audit-log": "🛡️・audit-log",
+    "bot-updates": "🚀・bot-updates",
+    "inactivity-log": "💤・inactivity-log",
     "mod-logs": "🛡️・mod-logs",
     "join-leave-logs": "📋・join-leave-logs",
     "Staff Room": "🔊・Staff Room",
@@ -1298,7 +1302,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
         return await interaction.followup.send("Orbital Command needs Manage Channels.", ephemeral=True)
 
     specs_by_category = dict(LAYOUT)
-    specs_by_category["OEC STAFF"] += (("staff-dashboard", "text"),)
+    specs_by_category["OEC STAFF"] += (("staff-dashboard", "text"), ("audit-log", "text"), ("bot-updates", "text"), ("inactivity-log", "text"))
     specs_by_category[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
     specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
@@ -1563,7 +1567,7 @@ from server_backups import register_backups
 backup_layout = dict(LAYOUT)
 backup_layout.pop("OEC COMPETITIVE", None)
 backup_layout["START HERE"] += (("support", "text"),)
-backup_layout["OEC STAFF"] += (("staff-dashboard", "text"),)
+backup_layout["OEC STAFF"] += (("staff-dashboard", "text"), ("audit-log", "text"), ("bot-updates", "text"), ("inactivity-log", "text"))
 backup_layout["OEC SUPPORT TICKETS"] = ()
 backup_layout["OEC SUPPORT ARCHIVE"] = ()
 backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
@@ -1594,6 +1598,10 @@ register_dashboard(bot, LOBBY_GUILD, STAFF_ROLES, category_key, channel_key, raw
 
 from final_permissions_audit import register_final_audit
 register_final_audit(bot, LOBBY_GUILD, STAFF_ROLES, GAME_ROLE_NAMES, category_key, channel_key)
+
+
+from monitoring import register_monitoring
+register_monitoring(bot, LOBBY_GUILD, STAFF_ROLES, category_key, channel_key, raw_team_channel_inventory)
 
 
 token = os.getenv("DISCORD_TOKEN")
