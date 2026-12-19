@@ -21,7 +21,6 @@ STAFF_ROLES = frozenset({"OEC Owner", "OEC Executive", "OEC Management", "OEC St
 LAYOUT = (
     ("START HERE", (("welcome", "text"), ("rules", "text"), ("announcements", "text"), ("roles", "text"))),
     ("OEC COMMUNITY", (("general", "text"), ("clips-and-media", "text"), ("looking-for-group", "text"), ("General Voice", "voice"))),
-    ("OEC COMPETITIVE", (("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"), ("Team Lobby", "voice"))),
     ("OEC CONTENT", (("content-drops", "text"), ("going-live", "text"), ("creator-chat", "text"), ("Creator Lounge", "voice"))),
     ("OEC STAFF", (("staff-chat", "text"), ("mod-logs", "text"), ("join-leave-logs", "text"), ("Staff Room", "voice"))),
 )
