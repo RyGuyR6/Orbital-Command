@@ -247,6 +247,46 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             write("UPDATE events SET message_id=?,channel_id=? WHERE id=? AND guild=?", (message.id,channel.id,current["id"],guild_id))
             return True
 
+    @bot.tree.command(name="post_schedule_help", description="Post the scheduling and attendance guide in the selected team's private channel")
+    async def post_schedule_help(interaction: discord.Interaction, team: TEAM):
+        if not await access(interaction,team,manage=True):
+            return
+        channel = private_channel(interaction.guild,team,"scrim-scheduling")
+        if not channel:
+            return await deny(interaction,"Team scheduling channel is missing, ambiguous, or not private.")
+        await interaction.response.defer(ephemeral=True)
+        embed = discord.Embed(
+            title=f"🛰️ ORBITAL ESPORTS | {team} Scheduling",
+            description="Coordinate scrims and competitive matches, confirm attendance, and keep your roster mission-ready.",
+            color=colors[team],
+        )
+        embed.add_field(
+            name="📅 Schedule a scrim or match",
+            value="Team captains and administrators: use `/scrim_schedule` with your team, opponent, start time, and optional notes. Select scrim or match.\nExample start: `2027-01-15 19:00` (Central Time). Discord displays the event in each player's local time.",
+            inline=False,
+        )
+        embed.add_field(
+            name="🎮 Confirm availability",
+            value="Use **Going**, **Maybe**, or **Unavailable** on the event's RSVP panel, or run `/scrim_rsvp` with the event ID. You can update your response until the event starts.",
+            inline=False,
+        )
+        embed.add_field(
+            name="📡 Team schedule",
+            value="`/scrim_list` — upcoming and recently started events\n`/scrim_details` — event details and attendance\n`/team_roster` — roster and captains",
+            inline=False,
+        )
+        embed.add_field(
+            name="🏆 Captain controls",
+            value="`/scrim_cancel` — cancel an event with a reason\n`/scrim_publish` — retry a failed announcement\n`/match_result` — record the score\n`/match_history` — view results and team record",
+            inline=False,
+        )
+        embed.set_footer(text="Orbital Command • Team Operations • Reminders approximately one hour before eligible events")
+        try:
+            await channel.send(embed=embed,allowed_mentions=mentions)
+        except discord.HTTPException as error:
+            return await interaction.followup.send(f"Could not publish the guide (Discord code {error.code}).",ephemeral=True)
+        await interaction.followup.send(f"{team} scheduling guide posted in {channel.mention}.",ephemeral=True,allowed_mentions=mentions)
+
     @bot.tree.command(name="scrim_schedule", description="Schedule an R6 or CS2 scrim or official match")
     @app_commands.describe(start="Central time YYYY-MM-DD HH:MM, or ISO date/time with an explicit UTC offset")
     async def scrim_schedule(interaction: discord.Interaction, team: TEAM, opponent: str, start: str,
