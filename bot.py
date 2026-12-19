@@ -274,7 +274,12 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
     if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
         return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    channels = await guild.fetch_channels()
+    inventory_note = ""
+    try:
+        channels = await guild.fetch_channels()
+    except discord.InvalidData as error:
+        channels = list(guild.channels)
+        inventory_note = f" Used the Discord channel cache. Review skipped channels manually (\x60{error}\x60)."
     layout_names = {name for name, _ in LAYOUT}
     categories = [c for c in channels if isinstance(c, discord.CategoryChannel)]
     keep = {c.id for c in categories if c.name in layout_names}
@@ -293,7 +298,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
         lines = [f"{c.category.name if c.category else '(uncategorized)'} / {c.name} ({c.id})" for c in targets]
         lines.extend(f"Unsupported, review manually: {c.name} ({c.id})" for c in unsupported)
         return await interaction.followup.send(
-            f"{len(targets)} channels ready to archive. Discord administrators retain access.",
+            f"{len(targets)} channels ready to archive. Discord administrators retain access.{inventory_note}",
             file=discord.File(BytesIO(("\n".join(lines) or "No legacy channels found.").encode()), filename="oec-archive-preview.txt"),
             ephemeral=True,
         )
@@ -320,7 +325,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
         log.exception("OEC archive stopped")
         return await interaction.followup.send(f"Archived {moved} channels before Discord stopped the move (code {error.code}). Rerun the preview to see what remains.", ephemeral=True)
     await interaction.followup.send(
-        f"Archived {moved} channels. {len(unsupported)} unsupported channels need manual review. Old category containers still exist.",
+        f"Archived {moved} channels. {len(unsupported)} unsupported channels need manual review. Old category containers still exist.{inventory_note}",
         ephemeral=True,
     )
 
