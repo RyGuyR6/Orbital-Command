@@ -9,7 +9,7 @@ ROLES = (
     ("OEC Management", 0xE74C3C, True),
     ("OEC Staff", 0x9B59B6, True),
     ("Team Captain", 0x3498DB, False),
-    ("OEC Player", 0x2ECC71, False),
+    ("R6 Team", 0x2ECC71, False),
     ("Content Creator", 0xE91E63, False),
     ("Community Member", 0x95A5A6, False),
 )
