@@ -49,7 +49,13 @@ CHANNEL_THEME = {
     "cs2-patch-notes": "📡・cs2-patch-notes",
     "team-updates": "📡・team-updates",
     "team-chat": "💬・team-chat",
-    "scrim-scheduling": "📅・team-operations",
+    "scrim-scheduling": "📅・team-schedule",
+    "team-roster": "📋・team-roster",
+    "scrim-central": "🎯・scrim-central",
+    "strategy-room": "🧠・strategy-room",
+    "vod-review": "🎥・vod-review",
+    "Team Comms": "🎙️・Team Comms",
+    "Practice Room": "🎯・Practice Room",
     "match-results": "🏆・match-results",
     "r6-scrims": "🎯・r6-scrims",
     "cs2-scrims": "🎯・cs2-scrims",
@@ -80,13 +86,16 @@ def category_key(name):
 
 def channel_key(name):
     # Legacy and new team operations names resolve to the same logical key.
-    if any(theme_equal(name, alias) for alias in ("scrim-scheduling","📅・scrim-scheduling","team-operations","📅・team-operations")):
+    if any(theme_equal(name, alias) for alias in ("scrim-scheduling","📅・scrim-scheduling","team-operations","📅・team-operations","team-schedule","📅・team-schedule")):
         return "scrim-scheduling"
+    for legacy in ("r6-scrims","cs2-scrims","R6 Team Voice","CS2 Team Voice"):
+        if theme_equal(name, legacy) or theme_equal(name, CHANNEL_THEME[legacy]):
+            return "scrim-central" if legacy.endswith("-scrims") else "Team Comms"
     return next((key for key, value in CHANNEL_THEME.items() if theme_equal(value, name)), name)
 
 
 def themed_channel_name(category, name):
-    return CHANNEL_THEME.get(name, name) if category_key(category.name) != category.name else ("team-operations" if name=="scrim-scheduling" else name)
+    return CHANNEL_THEME.get(name, name) if category_key(category.name) != category.name else ("team-schedule" if name=="scrim-scheduling" else name)
 
 
 def categories_named(categories, name):
@@ -399,6 +408,9 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
 
 
 TEAM_CATEGORIES = {"R6": "OEC R6 TEAM", "CS2": "OEC CS2 TEAM"}
+TEAM_CHANNEL_SPECS = (("team-updates","text"),("team-roster","text"),("scrim-scheduling","text"),
+    ("scrim-central","text"),("strategy-room","text"),("vod-review","text"),("match-results","text"),
+    ("team-chat","text"),("Team Comms","voice"),("Practice Room","voice"))
 
 
 @bot.tree.command(name="setup_team_channels", description="Set up complete private team categories and retire shared competitive channels")
@@ -435,15 +447,8 @@ async def setup_team_channels(interaction: discord.Interaction):
         }
         # Shared history is never assigned to just one roster. Only already team-specific
         # channels are moved; both rosters get fresh versions of the shared channels.
-        team_specific = {f"{label.lower()}-scrims", f"{label} Team Voice"}
-        specs = (
-            ("team-updates", discord.TextChannel),
-            ("team-chat", discord.TextChannel),
-            ("scrim-scheduling", discord.TextChannel),
-            ("match-results", discord.TextChannel),
-            (f"{label.lower()}-scrims", discord.TextChannel),
-            (f"{label} Team Voice", discord.VoiceChannel),
-        )
+        team_specific = {"scrim-central":f"{label.lower()}-scrims","Team Comms":f"{label} Team Voice"}
+        specs = tuple((name,discord.VoiceChannel if kind=="voice" else discord.TextChannel) for name,kind in TEAM_CHANNEL_SPECS)
         expected = {name for name, _ in specs}
         if destination and any(channel_key(ch.name) not in expected and not ch.permissions_synced for ch in destination.channels):
             return await interaction.followup.send(f"{category_name} has additional channels with custom permissions. Review them before running setup.", ephemeral=True)
@@ -451,7 +456,8 @@ async def setup_team_channels(interaction: discord.Interaction):
         for name, kind in specs:
             candidates = list(destination.channels) if destination else []
             if legacy and name in team_specific:
-                candidates += legacy.channels
+                old_name=team_specific[name]
+                candidates += [ch for ch in legacy.channels if theme_equal(ch.name,old_name) or theme_equal(ch.name,CHANNEL_THEME[old_name])]
             found = [ch for ch in candidates if channel_key(ch.name) == name]
             if len(found) > 1 or (found and not isinstance(found[0], kind)):
                 return await interaction.followup.send(f"Resolve duplicate or mismatched channels named {name} in {category_name}.", ephemeral=True)
@@ -1423,10 +1429,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
     specs_by_category[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
     specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
-        specs_by_category[category_name] = (
-            ("team-updates", "text"), ("team-chat", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
-            (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
-        )
+        specs_by_category[category_name] = TEAM_CHANNEL_SPECS
     changes = []
     missing = []
     problems = []
@@ -1452,7 +1455,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
                 missing.append(f"{category_name}/{name}")
                 continue
             channel = matches[0]
-            target = CHANNEL_THEME.get(name, name) if themed else ("team-operations" if name=="scrim-scheduling" else name)
+            target = CHANNEL_THEME.get(name, name) if themed else ("team-schedule" if name=="scrim-scheduling" else name)
             if not theme_equal(channel.name, target):
                 changes.append((channel, target))
     if problems:
@@ -1690,10 +1693,7 @@ backup_layout["OEC SUPPORT ARCHIVE"] = ()
 backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
 backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
 for label, category_name in TEAM_CATEGORIES.items():
-    backup_layout[category_name] = (
-        ("team-updates", "text"), ("team-chat", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
-        (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
-    )
+    backup_layout[category_name] = TEAM_CHANNEL_SPECS
 register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
 
 
