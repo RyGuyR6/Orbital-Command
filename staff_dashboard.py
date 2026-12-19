@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from collections import Counter
 from datetime import datetime, timedelta
@@ -15,6 +16,8 @@ import tickets
 import competitive
 import security
 import server_backups
+import monitoring
+from final_permissions_audit import RISK
 
 log=logging.getLogger("orbital-command.staff-dashboard")
 TITLE="🛰️ ORBITAL COMMAND | Staff Dashboard"
@@ -48,6 +51,67 @@ def briefing_state(guild,now):
 def mark_briefing(guild,anchor,message):
     tickets.write("UPDATE staff_weekly_briefing SET next_due=?,last_posted=?,last_message=? WHERE guild=? AND next_due<=?",
                   (shift_week(anchor,1),anchor,message,guild,anchor))
+
+
+def membership_snapshot(guild,now,total):
+    """One observed total per Central calendar date, no synthetic history."""
+    if total is None:
+        return
+    day=datetime.fromtimestamp(now,CENTRAL).date().isoformat()
+    tickets.write("""CREATE TABLE IF NOT EXISTS staff_member_daily (
+        guild INTEGER NOT NULL,day TEXT NOT NULL,observed INTEGER NOT NULL,
+        total INTEGER NOT NULL,PRIMARY KEY(guild,day))""")
+    tickets.write("INSERT OR IGNORE INTO staff_member_daily VALUES(?,?,?,?)",(guild,day,now,total))
+    cutoff=(datetime.fromtimestamp(now,CENTRAL).date()-timedelta(days=90)).isoformat()
+    tickets.write("DELETE FROM staff_member_daily WHERE guild=? AND day<?",(guild,cutoff))
+
+
+def membership_growth(guild,now,total):
+    if total is None:
+        return None
+    membership_snapshot(guild,now,total)
+    day=(datetime.fromtimestamp(now,CENTRAL).date()-timedelta(days=7)).isoformat()
+    rows=tickets.read("SELECT observed,total FROM staff_member_daily WHERE guild=? AND day=?",(guild,day))
+    if not rows:
+        return None
+    return total-rows[0]["total"],rows[0]["observed"]
+
+
+def activity_summary(members,activity,started,now):
+    eligible=[m for m in members if not m.bot and not m.pending]
+    cutoff=now-monitoring.INACTIVE_DAYS*86400
+    active=0
+    for m in eligible:
+        joined=int(m.joined_at.timestamp()) if m.joined_at else started
+        last=activity.get(m.id,0)
+        if cutoff<=last<=now and last>=max(started,joined):
+            active+=1
+    # The inactivity system uses <= at its threshold; exclude any last-seen
+    # boundary activity from the inactive count so categories cannot overlap.
+    inactive=sum(1 for m,last in monitoring.inactive_members(eligible,activity,started,now)
+                 if not (cutoff<=activity.get(m.id,0)<=now and
+                         activity.get(m.id,0)>=max(started,int(m.joined_at.timestamp()) if m.joined_at else started)))
+    return active,inactive,len(eligible)-active-inactive
+
+
+def role_health(roles,members,bot_member,staff_names):
+    names=Counter(r.name for r in roles)
+    by_name={r.name:r for r in roles if names[r.name]==1}
+    expected=set(staff_names)|{"R6 Team","CS2 Team","Team Captain","Community Member","Content Creator",
+        "CS2","R6","HELLDIVERS","Valorant","Zomboid"}
+    missing=sum(1 for n in expected if n not in by_name or by_name[n].managed)
+    privileged=sum(1 for r in roles if not r.managed and r.name not in staff_names and r.permissions.value&RISK)
+    bots_admin=sum(1 for m in members if m.bot and m.guild_permissions.administrator)
+    game_names=("CS2","R6","HELLDIVERS","Valorant","Zomboid")
+    games=sum(1 for n in game_names if n not in by_name or by_name[n].managed or
+              by_name[n].permissions.value or not bot_member or
+              not bot_member.guild_permissions.manage_roles or by_name[n]>=bot_member.top_role)
+    rosters={}
+    for team in ("R6","CS2"):
+        role=by_name.get(f"{team} Team")
+        rosters[team]=None if role is None or role.managed else sum(
+            1 for m in members if not m.bot and any(r.id==role.id for r in m.roles))
+    return missing,privileged,bots_admin,games,rosters
 
 
 def weekly_summary(guild,start,end,upcoming_from,upcoming_to):
@@ -193,7 +257,7 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         embed=discord.Embed(title=TITLE,description="Select a department below to view its current queue or status. All responses are private to you.",color=0x4389EA)
         embed.add_field(name="🎫 Support & Recruitment",value="Support tickets, applications, upcoming tryouts and pending evaluations.",inline=False)
         embed.add_field(name="🏆 Competitive",value="Upcoming matches and scrims for divisions you are authorized to view.",inline=False)
-        embed.add_field(name="🛡️ Server Operations",value="Moderation activity and administrator-only backup status.",inline=False)
+        embed.add_field(name="🛡️ Server Operations",value="Server health, moderation activity and administrator-only backup status.",inline=False)
         embed.set_footer(text="Orbital Command • Staff only • Read-only dashboard")
         return embed
 
@@ -310,6 +374,70 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         embed.set_footer(text="Preview only • No message scheduled or posted" if preview else f"Orbital Command • Monday 10 AM Central • Weekly period {end}")
         return embed
 
+
+    async def append_health_fields(embed,guild,now):
+        # Snapshot metrics remain aggregate-only, including in the shared weekly report.
+        total=guild.member_count
+        growth=membership_growth(guild.id,now,total)
+        growth_text=f"**{growth[0]:+d}** since <t:{growth[1]}:d> (7 calendar days ago)" if growth else "Collecting daily totals; no seven-day comparison yet."
+        embed.add_field(name="📈 Community growth",value=growth_text,inline=False)
+        try:
+            members=[m async for m in guild.fetch_members(limit=None)]
+            if total is None or len(members)!=total or len({m.id for m in members})!=len(members):
+                raise ValueError("Incomplete membership inventory")
+            roles=await guild.fetch_roles()
+            if not roles or not guild.me:
+                raise ValueError("Incomplete role inventory")
+            missing,privileged,bots_admin,games,rosters=role_health(roles,members,guild.me,staff_names)
+            embed.add_field(name="👥 Membership & rosters",value=f"Human members: **{sum(not m.bot for m in members)}** · Bots: **{sum(m.bot for m in members)}**\n"
+                +" · ".join(f"{team}: **{count if count is not None else 'Unavailable'}**" for team,count in rosters.items()),inline=False)
+            started=monitoring.state(guild.id,"activity_started")
+            if monitoring.state(guild.id,"enabled")=="1" and started:
+                started=int(started)
+                activity={r["member"]:r["last_seen"] for r in monitoring.read("SELECT member,last_seen FROM observed_activity WHERE guild=?",(guild.id,))}
+                active,inactive,unknown=activity_summary(members,activity,started,now)
+                embed.add_field(name="💤 Observed activity · 30 days",value=f"Observed active: **{active}** · Inactive threshold met: **{inactive}**\n"
+                   f"Insufficient observation: **{unknown}**\nTracking began <t:{started}:d>; messages or non-AFK voice presence only. No historical backfill or proof of inactivity.",inline=False)
+            else:
+                embed.add_field(name="💤 Observed activity",value="Monitoring has not been activated.",inline=False)
+            embed.add_field(name="🛡️ Permission checks",value=f"Roles missing/duplicate/managed: **{missing}** · Privileged non-staff roles: **{privileged}**\n"
+                f"Game-role concerns: **{games}** · Bots with Administrator: **{bots_admin}**\nQuick server-role checks only; administrators can run /final_permissions_audit for channel-level checks.",inline=False)
+        except Exception:
+            log.exception("Report member/role health unavailable")
+            embed.add_field(name="Membership and permission checks",value="Live inventory or monitoring data unavailable; not verified.",inline=False)
+        sha=os.getenv("RAILWAY_GIT_COMMIT_SHA","").lower()
+        commit=f"[{sha[:8]}](https://github.com/RyGuyR6/Orbital-Command/commit/{sha})" if re.fullmatch(r"[0-9a-f]{40}",sha) else "Unavailable"
+        latency=bot.latency
+        ping=f"{round(latency*1000)} ms" if 0<=latency<60 else "Unavailable"
+        embed.add_field(name="🚀 Bot health",value=f"Gateway: **{'Connected' if bot.is_ready() else 'Not ready'}** · Latency: **{ping}**\nRunning commit: {commit}\nSnapshot: <t:{now}:R>",inline=False)
+
+    async def refreshed_health(interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            now=int(time.time())
+            local=datetime.fromtimestamp(now,CENTRAL)
+            start=int((local-timedelta(days=7)).timestamp())
+            end=int((local+timedelta(days=7)).timestamp())
+            embed=weekly_embed(interaction.guild,start,now,now,end)
+            embed.title="🛰️ ORBITAL COMMAND | Server Health Report"
+            embed.set_footer(text="Private live report • Rolling seven-day operations • No server changes")
+            await append_health_fields(embed,interaction.guild,now)
+        except Exception:
+            log.exception("Health report refresh failed")
+            return await deny(interaction,"Health report could not be loaded. Try again later.")
+        if not await access(interaction):
+            return
+        await interaction.followup.send(embed=embed,view=HealthReportView(),ephemeral=True,allowed_mentions=mentions)
+
+    class HealthReportView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="Refresh Report",emoji="🔄",style=discord.ButtonStyle.primary,custom_id="oec:dashboard:health_refresh")
+        async def refresh(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if await access(interaction):
+                await refreshed_health(interaction)
+
     class BriefingPreviewView(discord.ui.View):
         def __init__(self,owner):
             super().__init__(timeout=300)
@@ -328,6 +456,7 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
                 start=int((local-timedelta(days=7)).timestamp())
                 end=int((local+timedelta(days=7)).timestamp())
                 embed=weekly_embed(interaction.guild,start,now,now,end,preview=True)
+                await append_health_fields(embed,interaction.guild,now)
                 state=briefing_state(guild_id,now)
                 embed.add_field(name="Next automatic briefing",value=f"<t:{state['next_due']}:F>",inline=False)
             except Exception:
@@ -343,6 +472,7 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         try:
             async with briefing_lock:
                 now=int(time.time())
+                membership_snapshot(guild_id,now,guild.member_count)
                 state=briefing_state(guild_id,now)
                 if state["next_due"]>now:
                     return
@@ -365,9 +495,10 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
                         mark_briefing(guild_id,anchor,message.id)
                         return
                 embed=weekly_embed(guild,shift_week(anchor,-1),anchor,now,shift_week(anchor,1))
+                await append_health_fields(embed,guild,now)
                 if not private_channel(channel):
                     return
-                message=await channel.send(embed=embed,allowed_mentions=mentions)
+                message=await channel.send(embed=embed,view=HealthReportView(),allowed_mentions=mentions)
                 mark_briefing(guild_id,anchor,message.id)
                 log.info("OEC weekly staff briefing posted for %s",anchor)
         except Exception:
@@ -432,6 +563,10 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         async def backups(self,i:discord.Interaction,b:discord.ui.Button):
             await self.display(i,"backups")
 
+        @discord.ui.button(label="Server Health",emoji="📊",style=discord.ButtonStyle.primary,row=2,custom_id="oec:dashboard:health")
+        async def health(self,i:discord.Interaction,b:discord.ui.Button):
+            await refreshed_health(i)
+
     @bot.tree.command(name="setup_staff_dashboard",description="Create or refresh the private read-only OEC staff dashboard")
     @app_commands.default_permissions(administrator=True)
     async def setup_staff_dashboard(interaction:discord.Interaction):
@@ -488,6 +623,7 @@ def register_dashboard(bot,guild_id,staff_names,category_key,channel_key,raw_inv
         nonlocal registered
         if not registered:
             bot.add_view(DashboardView())
+            bot.add_view(HealthReportView())
             registered=True
         if not weekly_briefing.is_running():
             weekly_briefing.start()
