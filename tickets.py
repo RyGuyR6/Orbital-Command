@@ -12,6 +12,8 @@ from typing import Literal
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
+from competitive import parse_start, roster_position
 
 log = logging.getLogger("orbital-command.tickets")
 TICKET_TYPES = {"support":"Support", "r6":"R6 application", "cs2":"CS2 application"}
@@ -41,6 +43,20 @@ def connect():
         CREATE UNIQUE INDEX IF NOT EXISTS one_active_ticket ON tickets(guild,kind,opener)
             WHERE status IN ('creating','open');
         CREATE INDEX IF NOT EXISTS ticket_status ON tickets(guild,status,id);
+        CREATE TABLE IF NOT EXISTS tryouts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, ticket INTEGER NOT NULL,
+            starts INTEGER NOT NULL, details TEXT NOT NULL, scheduler INTEGER NOT NULL, created INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'scheduled', reminded INTEGER NOT NULL DEFAULT 0);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_active_tryout ON tryouts(guild,ticket) WHERE status='scheduled';
+        CREATE INDEX IF NOT EXISTS tryout_reminders ON tryouts(guild,status,starts);
+        CREATE TABLE IF NOT EXISTS tryout_evaluators (
+            guild INTEGER NOT NULL, attempt INTEGER NOT NULL, evaluator INTEGER NOT NULL,
+            assigned INTEGER NOT NULL, dm_channel INTEGER NOT NULL, dm_message INTEGER NOT NULL,
+            PRIMARY KEY(guild,attempt,evaluator));
+        CREATE TABLE IF NOT EXISTS tryout_evaluations (
+            guild INTEGER NOT NULL, attempt INTEGER NOT NULL, evaluator INTEGER NOT NULL,
+            verdict TEXT NOT NULL, notes TEXT NOT NULL, updated INTEGER NOT NULL,
+            PRIMARY KEY(guild,attempt,evaluator));
     """)
     return conn
 
@@ -108,6 +124,45 @@ def finish_ticket(guild,ticket_id,status,reviewer,reason,transcript):
             return False
         conn.execute("UPDATE tickets SET status=?,reviewer=?,reviewed=?,resolution=?,transcript=? WHERE guild=? AND id=?",
                      (status,reviewer,int(time.time()),reason,transcript,guild,ticket_id))
+        return True
+
+
+def active_tryout(guild,ticket):
+    rows=read("SELECT * FROM tryouts WHERE guild=? AND ticket=? AND status='scheduled'",(guild,ticket))
+    return rows[0] if rows else None
+
+
+def schedule_tryout(guild,ticket,starts,details,actor,now):
+    if not now<starts<=now+366*86400:
+        raise ValueError("Choose a future date within one year.")
+    with closing(connect()) as conn,conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row=conn.execute("SELECT * FROM tickets WHERE guild=? AND id=? AND status='open'",(guild,ticket)).fetchone()
+        if not row or row["kind"] not in ("r6","cs2") or row["opener"]==actor:
+            return None
+        conn.execute("UPDATE tryouts SET status='superseded' WHERE guild=? AND ticket=? AND status='scheduled'",(guild,ticket))
+        return conn.execute("INSERT INTO tryouts(guild,ticket,starts,details,scheduler,created) VALUES(?,?,?,?,?,?)",
+                            (guild,ticket,starts,details,actor,now)).lastrowid
+
+
+def tryout_record(guild,attempt):
+    rows=read("""SELECT a.*,t.kind,t.opener,t.channel,t.status AS ticket_status FROM tryouts a
+                 JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket WHERE a.guild=? AND a.id=?""",(guild,attempt))
+    return rows[0] if rows else None
+
+
+def save_tryout_evaluation(guild,attempt,evaluator,verdict,notes,now,assigned=False):
+    if verdict not in ("ready","hold","decline") or not 1<=len(notes)<=1000:
+        return False
+    with closing(connect()) as conn,conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row=conn.execute("""SELECT a.*,t.opener,t.status AS ticket_status FROM tryouts a
+            JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket WHERE a.guild=? AND a.id=?""",(guild,attempt)).fetchone()
+        if not row or row["status"]!="scheduled" or row["ticket_status"]!="open" or row["starts"]>now or row["opener"]==evaluator:
+            return False
+        if assigned and not conn.execute("SELECT 1 FROM tryout_evaluators WHERE guild=? AND attempt=? AND evaluator=?",(guild,attempt,evaluator)).fetchone():
+            return False
+        conn.execute("INSERT OR REPLACE INTO tryout_evaluations VALUES(?,?,?,?,?,?)",(guild,attempt,evaluator,verdict,notes,now))
         return True
 
 
@@ -296,6 +351,358 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             return None
         return ticket
 
+    async def tryout_access(interaction,owner=None):
+        if owner is not None and interaction.user.id!=owner:
+            await deny(interaction,"This private menu belongs to another reviewer.")
+            return None
+        ticket=await review_access(interaction)
+        if not ticket:
+            return None
+        if ticket["kind"] not in ("r6","cs2"):
+            await deny(interaction,"Tryouts are available only in competitive applications.")
+            return None
+        return ticket
+
+    def eligible_evaluator(member,team):
+        if not isinstance(member,discord.Member) or member.bot or member.guild.id!=guild_id:
+            return False
+        roles=[r for r in member.guild.roles if r.name==f"{team} Team"]
+        if len(roles)!=1 or roles[0].managed or roles[0] not in member.roles:
+            return False
+        position=roster_position(guild_id,team,member.id)
+        if position is not None:
+            return position in ("captain","coach")
+        captains=[r for r in member.guild.roles if r.name=="Team Captain"]
+        return len(captains)==1 and not captains[0].managed and captains[0] in member.roles
+
+    def tryout_is_open(attempt):
+        return bool(attempt and attempt["status"]=="scheduled" and attempt["ticket_status"]=="open")
+
+    def tryout_embed(attempt,title="🛰️ Tryout Scheduled"):
+        embed=discord.Embed(title=f"{title} | {attempt['kind'].upper()}",
+            description=f"Application #{attempt['ticket']} • Tryout #{attempt['id']}",color=0x4389EA)
+        embed.add_field(name="Time",value=f"<t:{attempt['starts']}:F>\n<t:{attempt['starts']}:R>",inline=False)
+        embed.add_field(name="Details",value=attempt["details"],inline=False)
+        embed.set_footer(text="Orbital Esports • Recruitment")
+        return embed
+
+    async def notify_tryout_evaluators(guild,attempt_id,notice,reminder=False):
+        attempt=tryout_record(guild_id,attempt_id)
+        if not attempt:
+            return
+        rows=read("SELECT evaluator FROM tryout_evaluators WHERE guild=? AND attempt=?",(guild_id,attempt_id))
+        for row in rows:
+            try:
+                member=await guild.fetch_member(row["evaluator"])
+                if not eligible_evaluator(member,attempt["kind"].upper()):
+                    continue
+                if reminder:
+                    await member.send(embed=tryout_embed(attempt,notice),allowed_mentions=mentions)
+                else:
+                    await member.send(f"{attempt['kind'].upper()} tryout #{attempt_id}: {notice}",allowed_mentions=mentions)
+            except discord.HTTPException:
+                log.warning("OEC tryout evaluator notification failed for attempt %s",attempt_id)
+
+    class TryoutScheduleModal(discord.ui.Modal):
+        def __init__(self,owner,ticket):
+            super().__init__(title=f"{ticket['kind'].upper()} | Schedule tryout",timeout=300)
+            self.owner,self.ticket=owner,ticket["id"]
+            self.starts=discord.ui.TextInput(label="Date & time (Central)",placeholder="YYYY-MM-DD HH:MM",max_length=50)
+            self.details=discord.ui.TextInput(label="Tryout location / instructions",style=discord.TextStyle.paragraph,max_length=700)
+            self.add_item(self.starts)
+            self.add_item(self.details)
+            self.submitted=False
+
+        async def on_submit(self,interaction:discord.Interaction):
+            ticket=await tryout_access(interaction,self.owner)
+            if not ticket or ticket["id"]!=self.ticket or self.submitted:
+                return
+            try:
+                starts=parse_start(self.starts.value)
+                if not int(time.time())<starts<=int(time.time())+366*86400:
+                    raise ValueError()
+            except (ValueError,OverflowError):
+                return await deny(interaction,"Use a future Central date/time within one year (YYYY-MM-DD HH:MM); avoid ambiguous DST times.")
+            details=self.details.value.strip()
+            if not details:
+                return await deny(interaction,"Provide tryout instructions.")
+            self.submitted=True
+            await interaction.response.defer(ephemeral=True)
+            async with lock:
+                previous=active_tryout(guild_id,self.ticket)
+                try:
+                    attempt_id=schedule_tryout(guild_id,self.ticket,starts,details,interaction.user.id,int(time.time()))
+                except ValueError:
+                    return await deny(interaction,"The selected start is no longer in the future.")
+                if not attempt_id:
+                    return await deny(interaction,"Application is no longer open.")
+                attempt=tryout_record(guild_id,attempt_id)
+                if previous:
+                    await notify_tryout_evaluators(interaction.guild,previous["id"],"This session was rescheduled. Wait for a new evaluator invitation.")
+                if not allowed_private(interaction.channel,ticket["opener"]):
+                    return await deny(interaction,"Tryout saved, but the channel is no longer verified private. Staff should notify the applicant.")
+                try:
+                    await interaction.channel.send(embed=tryout_embed(attempt),allowed_mentions=mentions)
+                except discord.HTTPException:
+                    return await deny(interaction,"Tryout saved, but announcement failed. Notify the applicant privately.")
+            await interaction.followup.send(f"Tryout #{attempt_id} scheduled. Any earlier tryout was superseded; nominate evaluators for this session.",ephemeral=True)
+
+    class TryoutEvaluationModal(discord.ui.Modal):
+        def __init__(self,owner,attempt,assigned=False):
+            super().__init__(title=f"{attempt['kind'].upper()} | Tryout evaluation",timeout=300)
+            self.owner,self.attempt,self.assigned=owner,attempt["id"],assigned
+            self.verdict=discord.ui.TextInput(label="Recommendation: ready / hold / decline",max_length=7)
+            self.notes=discord.ui.TextInput(label="Private evaluation notes",style=discord.TextStyle.paragraph,max_length=1000)
+            self.add_item(self.verdict)
+            self.add_item(self.notes)
+            self.submitted=False
+
+        async def on_submit(self,interaction:discord.Interaction):
+            if interaction.user.id!=self.owner or self.submitted:
+                return await deny(interaction,"This evaluation form is unavailable.")
+            attempt=tryout_record(guild_id,self.attempt)
+            if not tryout_is_open(attempt) or attempt["starts"]>int(time.time()):
+                return await deny(interaction,"Tryout must be open and started before an evaluation can be recorded.")
+            if self.assigned:
+                if interaction.guild_id is not None:
+                    return await deny(interaction,"Open the evaluator form from your direct message.")
+            else:
+                ticket=await tryout_access(interaction,self.owner)
+                if not ticket or ticket["id"]!=attempt["ticket"]:
+                    return
+            verdict=self.verdict.value.strip().lower()
+            notes=self.notes.value.strip()
+            if verdict not in ("ready","hold","decline") or not notes:
+                return await deny(interaction,"Use ready, hold or decline and enter evaluation notes.")
+            self.submitted=True
+            await interaction.response.defer(ephemeral=True)
+            if self.assigned:
+                guild=bot.get_guild(guild_id)
+                try:
+                    member=await guild.fetch_member(self.owner) if guild else None
+                except discord.HTTPException:
+                    member=None
+                if not eligible_evaluator(member,attempt["kind"].upper()):
+                    return await deny(interaction,"Your designated captain/coach eligibility could not be verified.")
+            async with lock:
+                saved=save_tryout_evaluation(guild_id,self.attempt,self.owner,verdict,notes,int(time.time()),self.assigned)
+            await interaction.followup.send("Evaluation saved privately for OEC staff. This is not an application decision." if saved else "Tryout is no longer eligible. Evaluation not saved.",ephemeral=True,allowed_mentions=mentions)
+
+    class EvaluatorDMView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="Submit Evaluation",emoji="📋",style=discord.ButtonStyle.primary,custom_id="oec:tryout:evaluate")
+        async def evaluate(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if interaction.guild_id is not None or not interaction.message:
+                return await deny(interaction,"Use the private evaluator invitation.")
+            rows=read("SELECT * FROM tryout_evaluators WHERE guild=? AND evaluator=? AND dm_channel=? AND dm_message=?",
+                      (guild_id,interaction.user.id,interaction.channel_id,interaction.message.id))
+            if len(rows)!=1:
+                return await deny(interaction,"This evaluator invitation is invalid or was replaced.")
+            attempt=tryout_record(guild_id,rows[0]["attempt"])
+            guild=bot.get_guild(guild_id)
+            member=guild.get_member(interaction.user.id) if guild else None
+            if not tryout_is_open(attempt) or attempt["opener"]==interaction.user.id or not eligible_evaluator(member,attempt["kind"].upper()):
+                return await deny(interaction,"This tryout or your evaluator eligibility is no longer active.")
+            if attempt["starts"]>int(time.time()):
+                return await deny(interaction,"You can submit an evaluation after the tryout starts.")
+            await interaction.response.send_modal(TryoutEvaluationModal(interaction.user.id,attempt,assigned=True))
+
+    class EvaluatorSelect(discord.ui.View):
+        def __init__(self,ticket,attempt,owner):
+            super().__init__(timeout=300)
+            self.ticket,self.attempt,self.owner=ticket["id"],attempt["id"],owner
+            self.member=None
+            self.submitted=False
+
+        async def interaction_check(self,interaction):
+            ticket=await tryout_access(interaction,self.owner)
+            return bool(ticket and ticket["id"]==self.ticket and not self.submitted)
+
+        @discord.ui.select(cls=discord.ui.UserSelect,placeholder="Select this team's captain or coach",min_values=1,max_values=1,row=0)
+        async def pick(self,interaction:discord.Interaction,select:discord.ui.UserSelect):
+            member=select.values[0]
+            ticket=current_ticket(interaction)
+            if member.id==ticket["opener"] or not eligible_evaluator(member,ticket["kind"].upper()):
+                return await deny(interaction,"Select a captain or coach of this division, not the applicant.")
+            self.member=member.id
+            self.confirm.disabled=False
+            await interaction.response.edit_message(content=f"Send a private tryout invitation to <@{member.id}>? They receive the tryout time, applicant and instructions, but no ticket access.",view=self,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Send Evaluator Invitation",style=discord.ButtonStyle.primary,disabled=True,row=1)
+        async def confirm(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if self.submitted or self.member is None:
+                return await deny(interaction,"Choose an evaluator first.")
+            self.submitted=True
+            await interaction.response.defer(ephemeral=True)
+            async with lock:
+                attempt=tryout_record(guild_id,self.attempt)
+                if not tryout_is_open(attempt) or attempt["ticket"]!=self.ticket or attempt["opener"]==self.member:
+                    return await deny(interaction,"Tryout is no longer active.")
+                assigned=read("SELECT evaluator FROM tryout_evaluators WHERE guild=? AND attempt=?",(guild_id,self.attempt))
+                if any(row["evaluator"]==self.member for row in assigned):
+                    return await deny(interaction,"This evaluator already has an invitation for the current tryout.")
+                if len(assigned)>=5:
+                    return await deny(interaction,"This tryout already has five assigned evaluators.")
+                try:
+                    member=await interaction.guild.fetch_member(self.member)
+                    if not eligible_evaluator(member,attempt["kind"].upper()):
+                        return await deny(interaction,"Member is no longer an eligible captain or coach.")
+                    embed=tryout_embed(attempt,"📋 Evaluator Invitation")
+                    embed.add_field(name="Applicant",value=f"<@{attempt['opener']}>",inline=False)
+                    embed.add_field(name="Your assignment",value="Attend the tryout and submit a private evaluation afterward. This does not grant ticket access.",inline=False)
+                    message=await member.send(embed=embed,view=EvaluatorDMView(),allowed_mentions=mentions)
+                except discord.HTTPException:
+                    return await deny(interaction,"The evaluator could not be reached by DM. No assignment recorded; select another or collect a staff evaluation.")
+                write("INSERT OR REPLACE INTO tryout_evaluators VALUES(?,?,?,?,?,?)",
+                      (guild_id,self.attempt,self.member,int(time.time()),message.channel.id,message.id))
+            await interaction.followup.send("Private evaluator invitation sent.",ephemeral=True)
+
+    class CancelTryoutModal(discord.ui.Modal):
+        def __init__(self,owner,attempt):
+            super().__init__(title="Cancel tryout",timeout=300)
+            self.owner,self.attempt=owner,attempt["id"]
+            self.reason=discord.ui.TextInput(label="Cancellation reason",max_length=500,style=discord.TextStyle.paragraph)
+            self.add_item(self.reason)
+            self.submitted=False
+
+        async def on_submit(self,interaction:discord.Interaction):
+            ticket=await tryout_access(interaction,self.owner)
+            if not ticket or self.submitted:
+                return
+            reason=self.reason.value.strip()
+            if not reason:
+                return await deny(interaction,"Provide a cancellation reason.")
+            self.submitted=True
+            await interaction.response.defer(ephemeral=True)
+            async with lock:
+                changed=write("UPDATE tryouts SET status='cancelled' WHERE guild=? AND id=? AND ticket=? AND status='scheduled'",
+                              (guild_id,self.attempt,ticket["id"]))[1]
+                if not changed:
+                    return await deny(interaction,"Tryout is no longer active.")
+                await notify_tryout_evaluators(interaction.guild,self.attempt,"This tryout was cancelled.")
+                try:
+                    if not allowed_private(interaction.channel,ticket["opener"]):
+                        return await deny(interaction,"Tryout cancelled; channel privacy unavailable. Notify the applicant privately.")
+                    await interaction.channel.send(embed=discord.Embed(title="❌ Tryout cancelled",description=reason,color=0xD84A4A),allowed_mentions=mentions)
+                except discord.HTTPException:
+                    return await deny(interaction,"Tryout cancelled, but announcement failed. Notify the applicant privately.")
+            await interaction.followup.send("Tryout cancelled; the application remains open.",ephemeral=True)
+
+    class TryoutMenu(discord.ui.View):
+        def __init__(self,ticket,owner):
+            super().__init__(timeout=600)
+            self.ticket,self.owner=ticket["id"],owner
+
+        async def interaction_check(self,interaction):
+            ticket=await tryout_access(interaction,self.owner)
+            return bool(ticket and ticket["id"]==self.ticket)
+
+        @discord.ui.button(label="Schedule / Reschedule",emoji="📅",style=discord.ButtonStyle.primary,row=0)
+        async def schedule(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await interaction.response.send_modal(TryoutScheduleModal(self.owner,current_ticket(interaction)))
+
+        @discord.ui.button(label="Assign Evaluator",emoji="🎧",style=discord.ButtonStyle.secondary,row=0)
+        async def assign(self,interaction:discord.Interaction,button:discord.ui.Button):
+            attempt=active_tryout(guild_id,self.ticket)
+            if not attempt:
+                return await deny(interaction,"Schedule the tryout first.")
+            await interaction.response.send_message("Select a captain or coach from this division to receive a private evaluation invitation.",
+                view=EvaluatorSelect(current_ticket(interaction),attempt,self.owner),ephemeral=True)
+
+        @discord.ui.button(label="Record Evaluation",emoji="⭐",style=discord.ButtonStyle.success,row=1)
+        async def evaluate(self,interaction:discord.Interaction,button:discord.ui.Button):
+            attempt=active_tryout(guild_id,self.ticket)
+            if not attempt or attempt["starts"]>int(time.time()):
+                return await deny(interaction,"Schedule the tryout and wait until it starts before recording an evaluation.")
+            await interaction.response.send_modal(TryoutEvaluationModal(self.owner,tryout_record(guild_id,attempt["id"])))
+
+        @discord.ui.button(label="View Evaluations",emoji="📋",style=discord.ButtonStyle.secondary,row=1)
+        async def history(self,interaction:discord.Interaction,button:discord.ui.Button):
+            rows=read("""SELECT e.*,a.status FROM tryout_evaluations e JOIN tryouts a ON a.guild=e.guild AND a.id=e.attempt
+                WHERE a.guild=? AND a.ticket=? ORDER BY e.updated DESC LIMIT 5""",(guild_id,self.ticket))
+            embed=discord.Embed(title="Private tryout evaluations",description="Recommendations only; a staff member must still decide the application.",color=0x4389EA)
+            for row in rows:
+                embed.add_field(name=f"Tryout #{row['attempt']} · {row['status']} · {row['verdict'].title()}",
+                    value=f"<@{row['evaluator']}> · <t:{row['updated']}:f>\n{row['notes'][:900]}",inline=False)
+            if not rows:
+                embed.add_field(name="Evaluations",value="None recorded.",inline=False)
+            await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Cancel Tryout",emoji="❌",style=discord.ButtonStyle.danger,row=2)
+        async def cancel(self,interaction:discord.Interaction,button:discord.ui.Button):
+            attempt=active_tryout(guild_id,self.ticket)
+            if not attempt:
+                return await deny(interaction,"No active tryout to cancel.")
+            await interaction.response.send_modal(CancelTryoutModal(self.owner,attempt))
+
+    async def open_tryout_menu(interaction):
+        ticket=await tryout_access(interaction)
+        if not ticket:
+            return
+        attempt=active_tryout(guild_id,ticket["id"])
+        description=f"Tryout #{attempt['id']} · <t:{attempt['starts']}:F>" if attempt else "No active tryout scheduled."
+        embed=discord.Embed(title=f"🛰️ {ticket['kind'].upper()} | Tryout Management",description=description,color=0x4389EA)
+        embed.set_footer(text="Staff-only menu • Evaluations are private")
+        await interaction.response.send_message(embed=embed,view=TryoutMenu(ticket,interaction.user.id),ephemeral=True,allowed_mentions=mentions)
+
+    class TryoutEntryView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="Manage Tryout",emoji="🎯",style=discord.ButtonStyle.primary,custom_id="oec:tryout:manage")
+        async def manage(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await open_tryout_menu(interaction)
+
+    async def accepted_roster_access(interaction,owner=None):
+        ticket=current_ticket(interaction)
+        if (not ticket or (owner is not None and owner!=interaction.user.id) or
+                ticket["kind"] not in ("r6","cs2") or ticket["status"]!="accepted" or
+                interaction.user.id==ticket["opener"] or not interaction.user.guild_permissions.administrator or
+                not allowed_private(interaction.channel,ticket["opener"])):
+            await deny(interaction,"Only another OEC administrator can assign an accepted applicant from their private ticket.")
+            return None
+        return ticket
+
+    class RosterApprovalConfirm(discord.ui.View):
+        def __init__(self,owner,ticket):
+            super().__init__(timeout=300)
+            self.owner,self.ticket=owner,ticket["id"]
+            self.submitted=False
+
+        @discord.ui.button(label="Confirm Add as Player",emoji="✅",style=discord.ButtonStyle.success)
+        async def confirm(self,interaction:discord.Interaction,button:discord.ui.Button):
+            ticket=await accepted_roster_access(interaction,self.owner)
+            if not ticket or ticket["id"]!=self.ticket or self.submitted:
+                return
+            member=interaction.guild.get_member(ticket["opener"])
+            command=bot.tree.get_command("team_roster_add")
+            if not member or member.bot or not command:
+                return await deny(interaction,"Applicant is not available in the server roster. No role assigned.")
+            self.submitted=True
+            # Reuse the established roster role safety and administrator checks.
+            await command.callback(interaction,ticket["kind"].upper(),member,"player")
+
+        @discord.ui.button(label="Cancel",style=discord.ButtonStyle.secondary)
+        async def cancel(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if interaction.user.id!=self.owner or self.submitted:
+                return await deny(interaction,"This confirmation is unavailable.")
+            self.submitted=True
+            await interaction.response.edit_message(content="Roster assignment cancelled.",view=None)
+
+    class AcceptedRosterView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        @discord.ui.button(label="Assign to Roster",emoji="🎖️",style=discord.ButtonStyle.success,custom_id="oec:tryout:roster")
+        async def assign(self,interaction:discord.Interaction,button:discord.ui.Button):
+            ticket=await accepted_roster_access(interaction)
+            if not ticket:
+                return
+            await interaction.response.send_message(f"Add <@{ticket['opener']}> to the **{ticket['kind'].upper()}** roster as a **Player**? Only that team role will be assigned.",
+                view=RosterApprovalConfirm(interaction.user.id,ticket),ephemeral=True,allowed_mentions=mentions)
+
     class ResolutionModal(discord.ui.Modal):
         def __init__(self,status):
             super().__init__(title=f"Ticket | {status.title()}",timeout=300)
@@ -315,6 +722,11 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             if not application:
                 self.remove_item(self.accept)
                 self.remove_item(self.decline)
+                self.remove_item(self.tryout)
+
+        @discord.ui.button(label="Manage Tryout",emoji="🎯",style=discord.ButtonStyle.primary,row=1,custom_id="oec:ticket:tryout")
+        async def tryout(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await open_tryout_menu(interaction)
 
         @discord.ui.button(label="Claim",style=discord.ButtonStyle.primary,custom_id="oec:ticket:claim")
         async def claim(self,interaction:discord.Interaction,button:discord.ui.Button):
@@ -384,7 +796,10 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             return
         if not claim_ticket(guild_id,ticket["id"],interaction.user.id):
             return await deny(interaction,"Already claimed by another reviewer, or closed.")
-        await interaction.response.send_message(f"Ticket #{ticket['id']} claimed by {interaction.user.mention}.",allowed_mentions=mentions)
+        if ticket["kind"] in ("r6","cs2"):
+            await interaction.response.send_message(f"Ticket #{ticket['id']} claimed by {interaction.user.mention}.",view=TryoutEntryView(),allowed_mentions=mentions)
+        else:
+            await interaction.response.send_message(f"Ticket #{ticket['id']} claimed by {interaction.user.mention}.",allowed_mentions=mentions)
 
     async def collect_transcript(channel,ticket,reason,status,reviewer):
         lines=[f"OEC ticket #{ticket['id']} | {ticket['kind']} | {status}",
@@ -460,7 +875,10 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
             if ticket["kind"]!="support":
                 embed.set_footer(text="Application decision only. No roster roles were changed.")
             try:
-                await channel.send(embed=embed,allowed_mentions=mentions)
+                if status=="accepted" and ticket["kind"] in ("r6","cs2"):
+                    await channel.send(embed=embed,view=AcceptedRosterView(),allowed_mentions=mentions)
+                else:
+                    await channel.send(embed=embed,allowed_mentions=mentions)
             except discord.HTTPException:
                 pass
             await interaction.followup.send(f"Ticket #{ticket['id']} {status}. Ticket locked for regular members. "+("Transcript saved." if transcript else "Transcript unavailable; ask staff to retry with /ticket_transcript."),ephemeral=True)
@@ -624,10 +1042,43 @@ def register_tickets(bot,guild_id,staff_names,category_key,channel_key,raw_inven
                 return await deny(interaction,"Transcript unavailable; the original channel may be inaccessible.")
         await interaction.followup.send("Private ticket transcript — do not share outside authorized staff.",file=discord.File(BytesIO(transcript.encode("utf-8")),filename=f"oec-ticket-{ticket_id:04d}.txt"),ephemeral=True)
 
+    @tasks.loop(minutes=5)
+    async def tryout_reminders():
+        guild=bot.get_guild(guild_id)
+        if not guild or guild.unavailable or not bot.is_ready():
+            return
+        try:
+            now=int(time.time())
+            rows=read("""SELECT a.id FROM tryouts a JOIN tickets t ON t.guild=a.guild AND t.id=a.ticket
+                WHERE a.guild=? AND a.status='scheduled' AND a.reminded=0 AND t.status='open'
+                AND a.starts>? AND a.starts<=? ORDER BY a.starts LIMIT 20""",(guild_id,now,now+3600))
+            for row in rows:
+                async with lock:
+                    attempt=tryout_record(guild_id,row["id"])
+                    if not tryout_is_open(attempt) or attempt["reminded"] or attempt["starts"]<=int(time.time()):
+                        continue
+                    try:
+                        channel=await guild.fetch_channel(attempt["channel"])
+                        if not isinstance(channel,discord.TextChannel) or not allowed_private(channel,attempt["opener"]):
+                            continue
+                        await channel.send(content=f"<@{attempt['opener']}>",embed=tryout_embed(attempt,"⏰ Tryout Reminder"),
+                            allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=attempt["opener"])],roles=False,everyone=False,replied_user=False))
+                        write("UPDATE tryouts SET reminded=1 WHERE guild=? AND id=?",(guild_id,attempt["id"]))
+                        await notify_tryout_evaluators(guild,attempt["id"],"⏰ Tryout Reminder",reminder=True)
+                    except (discord.HTTPException,discord.InvalidData):
+                        log.warning("OEC tryout reminder failed for %s",attempt["id"])
+        except Exception:
+            log.exception("OEC tryout reminder check failed")
+
     @bot.listen("on_ready")
     async def register_views():
         nonlocal view_registered
         if not view_registered:
             bot.add_view(IntakePanel())
             bot.add_view(TicketPanel())
+            bot.add_view(TryoutEntryView())
+            bot.add_view(EvaluatorDMView())
+            bot.add_view(AcceptedRosterView())
             view_registered=True
+        if not tryout_reminders.is_running():
+            tryout_reminders.start()
