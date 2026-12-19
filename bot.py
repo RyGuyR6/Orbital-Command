@@ -215,6 +215,57 @@ async def purge(interaction: discord.Interaction, amount: app_commands.Range[int
     await interaction.followup.send(f"Deleted {len(deleted)} messages.", ephemeral=True)
 
 
+
+OEC_STAFF_MIGRATION = {
+    "OEC Owner": ("deity0870", "meltaliz", "deity8407"),
+    "OEC Executive": ("player_one", "hteam99", "meltaliz", "ryguyyy97", "deity8407", "smiley9862"),
+}
+
+
+@bot.tree.command(name="migrate_staff", description="Preview or apply the reviewed OEC staff assignments")
+@app_commands.default_permissions(administrator=True)
+async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or interaction.user.id != guild.owner_id:
+        return await interaction.response.send_message("Only the OEC server owner can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    members = {}
+    async for member in guild.fetch_members(limit=None):
+        if not member.bot:
+            members[member.name.lower()] = member
+    assignments = []
+    problems = []
+    for name, usernames in OEC_STAFF_MIGRATION.items():
+        roles = [role for role in guild.roles if role.name == name]
+        if len(roles) != 1 or roles[0].managed or roles[0] >= guild.me.top_role:
+            problems.append(f"{name}: expected one editable role below Orbital Command.")
+            continue
+        for username in usernames:
+            member = members.get(username)
+            if member is None:
+                problems.append(f"Member not found: {username}")
+            else:
+                assignments.append((member, roles[0]))
+    if problems:
+        return await interaction.followup.send("\n".join(problems), ephemeral=True)
+    if not apply:
+        lines = [f"{member.name} → {role.name}" for member, role in assignments]
+        return await interaction.followup.send("\n".join(lines), ephemeral=True)
+    added = 0
+    for member, role in assignments:
+        if role in member.roles:
+            continue
+        try:
+            await member.add_roles(role, reason="OEC staff migration confirmed by server owner")
+        except discord.HTTPException:
+            return await interaction.followup.send(
+                f"Stopped after adding {added} assignments. Check role permissions, then rerun.",
+                ephemeral=True,
+            )
+        added += 1
+    await interaction.followup.send(f"Added {added} staff role assignments.", ephemeral=True)
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
