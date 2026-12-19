@@ -44,6 +44,7 @@ CHANNEL_THEME = {
     "r6-patch-notes": "📡・r6-patch-notes",
     "cs2-patch-notes": "📡・cs2-patch-notes",
     "team-updates": "📡・team-updates",
+    "team-chat": "💬・team-chat",
     "scrim-scheduling": "📅・scrim-scheduling",
     "match-results": "🏆・match-results",
     "r6-scrims": "🎯・r6-scrims",
@@ -426,6 +427,7 @@ async def setup_team_channels(interaction: discord.Interaction):
         team_specific = {f"{label.lower()}-scrims", f"{label} Team Voice"}
         specs = (
             ("team-updates", discord.TextChannel),
+            ("team-chat", discord.TextChannel),
             ("scrim-scheduling", discord.TextChannel),
             ("match-results", discord.TextChannel),
             (f"{label.lower()}-scrims", discord.TextChannel),
@@ -484,7 +486,7 @@ async def setup_team_channels(interaction: discord.Interaction):
                 suffix += 1
             await legacy.edit(name=archive_name, overwrites=archive_overwrites, reason="Retire shared OEC competitive category")
     except discord.HTTPException as error:
-        return await interaction.followup.send(f"Setup stopped (Discord code {error.code}). Completed {len(finished)} of 10 team channels. Rerun after correcting permissions. No channels were deleted.", ephemeral=True)
+        return await interaction.followup.send(f"Setup stopped (Discord code {error.code}). Completed {len(finished)} of {sum(len(plan[3]) for plan in plans)} team channels. Rerun after correcting permissions. No channels were deleted.", ephemeral=True)
 
     await interaction.followup.send(
         f"Both private team categories are ready ({len(finished)} channels). "
@@ -492,6 +494,50 @@ async def setup_team_channels(interaction: discord.Interaction):
         + "Existing team and shared message histories were preserved.",
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="setup_team_chat", description="Create missing private R6 and CS2 team text chats without changing existing channels")
+@app_commands.default_permissions(administrator=True)
+async def setup_team_chat(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can use this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    me = guild.me
+    if not me or not (me.guild_permissions.manage_channels and me.guild_permissions.manage_roles):
+        return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles.", ephemeral=True)
+    roles = await guild.fetch_roles()
+    try:
+        channels = await guild.fetch_channels()
+    except discord.InvalidData:
+        return await interaction.followup.send("Discord returned an incomplete channel inventory. No channels were created.", ephemeral=True)
+    plans = []
+    for team, logical in TEAM_CATEGORIES.items():
+        team_roles = [role for role in roles if role.name == f"{team} Team"]
+        categories = [ch for ch in channels if isinstance(ch, discord.CategoryChannel) and category_key(ch.name) == logical]
+        if len(team_roles) != 1 or team_roles[0].managed or len(categories) != 1:
+            return await interaction.followup.send(f"{team}: expected one team role and one team category. No channels were created.", ephemeral=True)
+        role, category = team_roles[0], categories[0]
+        found = [ch for ch in channels if getattr(ch,"category_id",None)==category.id and channel_key(ch.name)=="team-chat"]
+        if len(found)>1 or (found and not isinstance(found[0],discord.TextChannel)):
+            return await interaction.followup.send(f"{team}: duplicate or mismatched team-chat. No channels were created.",ephemeral=True)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False,connect=False),
+            role: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,connect=True,speak=True),
+            me: discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,manage_channels=True,manage_roles=True),
+        }
+        plans.append((team,category,found[0] if found else None,overwrites))
+    results=[]
+    for team,category,existing,overwrites in plans:
+        if existing:
+            results.append(f"{team}: {existing.mention} already exists; permissions left unchanged.")
+            continue
+        try:
+            created=await guild.create_text_channel(themed_channel_name(category,"team-chat"),category=category,overwrites=overwrites,reason="OEC private team text chat")
+            results.append(f"{team}: created {created.mention}.")
+        except discord.HTTPException as error:
+            results.append(f"{team}: creation failed (Discord code {error.code}).")
+    await interaction.followup.send("\n".join(results),ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="setup_archive_access", description="Grant OEC owners and executives read access to archived channels")
@@ -1160,7 +1206,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
     specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
         specs_by_category[category_name] = (
-            ("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
+            ("team-updates", "text"), ("team-chat", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
             (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
         )
     changes = []
@@ -1423,7 +1469,7 @@ backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "te
 backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
 for label, category_name in TEAM_CATEGORIES.items():
     backup_layout[category_name] = (
-        ("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
+        ("team-updates", "text"), ("team-chat", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
         (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
     )
 register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
