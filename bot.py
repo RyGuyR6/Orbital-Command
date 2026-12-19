@@ -1445,6 +1445,10 @@ async def command_error(interaction: discord.Interaction, error: app_commands.Ap
         await interaction.response.send_message(message, ephemeral=True)
 
 
+from creator_alerts import register_creator_alerts
+register_creator_alerts(bot, channel_named, LOBBY_GUILD)
+
+
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN is required")
