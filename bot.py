@@ -21,7 +21,13 @@ def role_named(guild: discord.Guild, name: str):
 
 
 def channel_named(guild: discord.Guild, name: str):
-    return discord.utils.get(guild.channels, name=name)
+    for category_name, channels in LAYOUT:
+        if (name, "text") in channels:
+            category = discord.utils.get(guild.categories, name=category_name)
+            if category is not None:
+                return discord.utils.get(category.text_channels, name=name)
+            return None
+    return None
 
 
 def staff_only(interaction: discord.Interaction) -> bool:
@@ -142,7 +148,8 @@ async def setup_server(interaction: discord.Interaction):
             category = await guild.create_category(category_name, overwrites=overwrites, reason="Orbital Command setup")
             created_channels.append(category_name)
         for name, kind in channels:
-            if channel_named(guild, name):
+            existing = category.voice_channels if kind == "voice" else category.text_channels
+            if discord.utils.get(existing, name=name):
                 continue
             if kind == "voice":
                 await guild.create_voice_channel(name, category=category, reason="Orbital Command setup")
