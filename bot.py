@@ -41,6 +41,8 @@ CHANNEL_THEME = {
     "General Voice": "🔊・General Voice",
     "➕ Join to Create": "➕・Launch a Lobby",
     "lobby-controls": "🎛️・lobby-controls",
+    "r6-patch-notes": "📡・r6-patch-notes",
+    "cs2-patch-notes": "📡・cs2-patch-notes",
     "team-updates": "📡・team-updates",
     "scrim-scheduling": "📅・scrim-scheduling",
     "match-results": "🏆・match-results",
@@ -1189,6 +1191,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
 
     specs_by_category = dict(LAYOUT)
     specs_by_category[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "text"))
+    specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
         specs_by_category[category_name] = (
             ("team-updates", "text"), ("scrim-scheduling", "text"), ("match-results", "text"),
@@ -1247,6 +1250,189 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
         f"{'Orbital theme applied' if themed else 'Original names restored'}: {completed} items renamed; {len(missing)} missing items skipped. "
         "No channels were created or deleted. Permissions and messages were left intact.", ephemeral=True,
     )
+
+
+
+# Official publisher announcements via Steam's public ISteamNews endpoint.
+import json
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+PATCH_GAMES = {
+    "R6": {"appid": 359550, "title": "RAINBOW SIX SIEGE", "channel": "r6-patch-notes", "emoji": "🔴"},
+    "CS2": {"appid": 730, "title": "COUNTER-STRIKE 2", "channel": "cs2-patch-notes", "emoji": "🔵"},
+}
+patch_mutex = asyncio.Lock()
+
+
+def patch_query(sql, args=()):
+    root = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")
+    path = Path(os.getenv("OEC_PATCH_DB") or str(root / "patch_notes.sqlite3"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS patch_config (game TEXT PRIMARY KEY, channel_id INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS patch_seen (game TEXT, gid TEXT, PRIMARY KEY (game, gid))")
+            db.execute("CREATE TABLE IF NOT EXISTS patch_initialized (game TEXT PRIMARY KEY)")
+            return db.execute(sql, args).fetchall()
+    finally:
+        db.close()
+
+
+def is_patch_title(game, title):
+    text = title.casefold()
+    if any(word in text for word in ("test server", "maintenance", "known issues", "preview", "retrospective")):
+        return False
+    if re.search(r"\b(?:patch|release)\s+notes\b", text):
+        return True
+    return game == "CS2" and bool(re.search(r"\b(?:counter-strike 2|cs2)\s+update\b", text))
+
+
+def fetch_patch_items(game):
+    appid = PATCH_GAMES[game]["appid"]
+    params = urlencode({"appid": appid, "count": 50, "maxlength": 1, "feeds": "steam_community_announcements"})
+    url = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?" + params
+    request = Request(url, headers={"User-Agent": "Orbital-Command/1.0", "Accept": "application/json"})
+    with urlopen(request, timeout=15) as response:
+        data = json.loads(response.read(2_000_001))
+    appnews = data.get("appnews", {})
+    if int(appnews.get("appid", 0)) != appid or not isinstance(appnews.get("newsitems"), list):
+        raise ValueError("Unexpected Steam news response")
+    items = {}
+    for item in appnews["newsitems"]:
+        if not isinstance(item, dict) or item.get("feedname") != "steam_community_announcements":
+            continue
+        gid = str(item.get("gid", ""))
+        title = str(item.get("title", "")).strip()
+        if not gid.isdecimal() or not title or not is_patch_title(game, title):
+            continue
+        try:
+            published = datetime.fromtimestamp(int(item["date"]), tz=timezone.utc)
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            continue
+        link = str(item.get("url", ""))
+        parsed = urlsplit(link)
+        if parsed.scheme == "http" and parsed.hostname in ("store.steampowered.com", "steamcommunity.com", "www.ubisoft.com", "www.counter-strike.net", "counter-strike.net"):
+            link = "https://" + link.split("://", 1)[1]
+            parsed = urlsplit(link)
+        if parsed.scheme != "https" or parsed.hostname not in ("store.steampowered.com", "steamcommunity.com", "www.ubisoft.com", "www.counter-strike.net", "counter-strike.net") or len(link) > 900 or any(ch in link for ch in "()\n\r"):
+            link = f"https://store.steampowered.com/news/app/{appid}"
+        items[gid] = (gid, title[:240], published, link)
+    return sorted(items.values(), key=lambda item: (item[2], item[0]))
+
+
+async def scan_patch_game(guild, game, channel_id):
+    info = PATCH_GAMES[game]
+    channel = guild.get_channel(channel_id)
+    if not isinstance(channel, discord.TextChannel) or channel.category is None or category_key(channel.category.name) != LOBBY_CATEGORY or channel_key(channel.name) != info["channel"]:
+        return "channel missing or renamed unexpectedly; run /setup_patch_notes"
+    items = await asyncio.to_thread(fetch_patch_items, game)
+    if not items:
+        return "no matching official patch posts in the latest feed"
+    initialized = bool(patch_query("SELECT game FROM patch_initialized WHERE game=?", (game,)))
+    seen = {gid for (gid,) in patch_query("SELECT gid FROM patch_seen WHERE game=?", (game,))}
+    if not initialized:
+        # First run: seed older history so members only receive the latest patch.
+        for gid, _, _, _ in items[:-1]:
+            patch_query("INSERT OR IGNORE INTO patch_seen VALUES (?, ?)", (game, gid))
+            seen.add(gid)
+        patch_query("INSERT OR IGNORE INTO patch_initialized VALUES (?)", (game,))
+    pending = [item for item in items if item[0] not in seen]
+    count = 0
+    for gid, title, published, link in pending[:5]:
+        embed = discord.Embed(
+            title=f"{info['emoji']} {info['title']} • PATCH TRANSMISSION",
+            description=f"**{discord.utils.escape_markdown(title)}**\nA new official update is available. Open the publisher's announcement for the full patch notes.",
+            color=0x00AAFF, url=link, timestamp=published,
+        )
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.add_field(name="📡 Official update", value=f"[Read the patch notes]({link})", inline=False)
+        embed.set_footer(text=f"ORBITAL ESPORTS • Patch intelligence | {game}")
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        patch_query("INSERT OR IGNORE INTO patch_seen VALUES (?, ?)", (game, gid))
+        count += 1
+    patch_query("INSERT OR IGNORE INTO patch_initialized VALUES (?)", (game,))
+    return f"{count} new patch alert(s)" if count else "up to date"
+
+
+async def run_patch_scan(guild):
+    results = []
+    async with patch_mutex:
+        configured = dict(patch_query("SELECT game, channel_id FROM patch_config"))
+        for game in PATCH_GAMES:
+            if game not in configured:
+                results.append(f"{game}: not configured")
+                continue
+            try:
+                status = await scan_patch_game(guild, game, configured[game])
+                results.append(f"{game}: {status}")
+            except Exception as error:
+                log.exception("Official patch scan failed for %s", game)
+                results.append(f"{game}: check failed ({type(error).__name__}); will retry")
+    return results
+
+
+@tasks.loop(hours=1)
+async def patch_notes_loop():
+    guild = bot.get_guild(LOBBY_GUILD)
+    if guild is None or guild.unavailable or not bot.is_ready():
+        return
+    try:
+        await run_patch_scan(guild)
+    except Exception:
+        log.exception("OEC patch scan failed")
+
+
+@bot.listen("on_ready")
+async def start_patch_notes():
+    if not patch_notes_loop.is_running():
+        patch_notes_loop.start()
+
+
+@bot.tree.command(name="setup_patch_notes", description="Create official R6 and CS2 patch alert channels")
+@app_commands.default_permissions(administrator=True)
+async def setup_patch_notes(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != LOBBY_GUILD or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    categories = categories_named(guild.categories, LOBBY_CATEGORY)
+    if len(categories) != 1:
+        return await interaction.followup.send("Expected one OEC community category.", ephemeral=True)
+    category = categories[0]
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return await interaction.followup.send("Orbital Command needs Manage Channels.", ephemeral=True)
+    async with patch_mutex:
+        plans = []
+        for game, info in PATCH_GAMES.items():
+            name = info["channel"]
+            matches = [ch for ch in category.channels if channel_key(ch.name) == name]
+            if len(matches) > 1 or (matches and not isinstance(matches[0], discord.TextChannel)):
+                return await interaction.followup.send(f"Resolve duplicate or mismatched channels for {name}.", ephemeral=True)
+            plans.append((game, name, matches[0] if matches else None))
+        for game, name, channel in plans:
+            if channel is None:
+                channel = await category.create_text_channel(themed_channel_name(category, name), reason="OEC official patch alerts")
+            permissions = channel.permissions_for(guild.me)
+            if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+                return await interaction.followup.send(f"Orbital Command needs View Channel, Send Messages and Embed Links in {channel.mention}.", ephemeral=True)
+            patch_query("INSERT OR REPLACE INTO patch_config VALUES (?, ?)", (game, channel.id))
+    results = await run_patch_scan(guild)
+    warning = "" if os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.getenv("OEC_PATCH_DB") else "\nUse persistent Railway storage to retain posted IDs across redeploys."
+    await interaction.followup.send("Patch alerts configured. Checking hourly.\n" + "\n".join(results) + warning, ephemeral=True)
+
+
+@bot.tree.command(name="check_patch_notes", description="Check official R6 and CS2 patch feeds now")
+@app_commands.default_permissions(administrator=True)
+async def check_patch_notes(interaction: discord.Interaction):
+    if interaction.guild_id != LOBBY_GUILD or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    await interaction.followup.send("\n".join(await run_patch_scan(interaction.guild)), ephemeral=True)
 
 
 @bot.tree.error
