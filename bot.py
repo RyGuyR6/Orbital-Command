@@ -48,7 +48,7 @@ CHANNEL_THEME = {
     "cs2-patch-notes": "📡・cs2-patch-notes",
     "team-updates": "📡・team-updates",
     "team-chat": "💬・team-chat",
-    "scrim-scheduling": "📅・scrim-scheduling",
+    "scrim-scheduling": "📅・team-operations",
     "match-results": "🏆・match-results",
     "r6-scrims": "🎯・r6-scrims",
     "cs2-scrims": "🎯・cs2-scrims",
@@ -74,11 +74,14 @@ def category_key(name):
 
 
 def channel_key(name):
+    # Legacy and new team operations names resolve to the same logical key.
+    if any(theme_equal(name, alias) for alias in ("scrim-scheduling","📅・scrim-scheduling","team-operations","📅・team-operations")):
+        return "scrim-scheduling"
     return next((key for key, value in CHANNEL_THEME.items() if theme_equal(value, name)), name)
 
 
 def themed_channel_name(category, name):
-    return CHANNEL_THEME.get(name, name) if category_key(category.name) != category.name else name
+    return CHANNEL_THEME.get(name, name) if category_key(category.name) != category.name else ("team-operations" if name=="scrim-scheduling" else name)
 
 
 def categories_named(categories, name):
@@ -514,6 +517,50 @@ def raw_team_channel_inventory(raw):
         inventory.append((channel_id,parent_id,kind,name))
         seen.add(channel_id)
     return inventory
+
+
+@bot.tree.command(name="rename_team_operations", description="Rename only the two existing R6 and CS2 scheduling channels")
+@app_commands.default_permissions(administrator=True)
+async def rename_team_operations(interaction: discord.Interaction):
+    guild=interaction.guild
+    if guild is None or guild.id!=1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("OEC administrators only.",ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return await interaction.followup.send("Orbital Command needs Manage Channels. No changes made.",ephemeral=True)
+    try:
+        # Use the complete raw inventory so unsupported channel types cannot hide duplicates.
+        inventory=raw_team_channel_inventory(await guild._state.http.get_all_guild_channels(guild.id))
+    except (discord.HTTPException,discord.InvalidData,AttributeError,TypeError,ValueError,KeyError):
+        return await interaction.followup.send("Could not verify the complete channel inventory. No names changed.",ephemeral=True)
+    plans=[]
+    for team,logical in TEAM_CATEGORIES.items():
+        categories=[row for row in inventory if row[2]==4 and category_key(row[3])==logical]
+        if len(categories)!=1:
+            return await interaction.followup.send(f"{team}: expected exactly one team category. No names changed.",ephemeral=True)
+        parent=categories[0][0]
+        matches=[row for row in inventory if row[1]==parent and channel_key(row[3])=="scrim-scheduling"]
+        if len(matches)!=1 or matches[0][2]!=0:
+            return await interaction.followup.send(f"{team}: missing, duplicate or mismatched scheduling channel. No names changed.",ephemeral=True)
+        try:
+            channel=await guild.fetch_channel(matches[0][0])
+        except (discord.HTTPException,discord.InvalidData):
+            return await interaction.followup.send(f"{team}: channel could not be verified. No names changed.",ephemeral=True)
+        if not isinstance(channel,discord.TextChannel) or channel.category_id!=parent or channel_key(channel.name)!="scrim-scheduling":
+            return await interaction.followup.send(f"{team}: channel changed during verification. No names changed.",ephemeral=True)
+        plans.append((team,channel))
+    result=[]
+    target=CHANNEL_THEME["scrim-scheduling"]
+    for team,channel in plans:
+        if theme_equal(channel.name,target):
+            result.append(f"{team}: {channel.mention} already named correctly.")
+            continue
+        try:
+            updated=await channel.edit(name=target,reason="OEC team operations channel rename requested by administrator")
+            result.append(f"{team}: {(updated or channel).mention} renamed.")
+        except discord.HTTPException as error:
+            result.append(f"{team}: rename failed (Discord code {error.code}). Retry this command.")
+    await interaction.followup.send("\n".join(result)+"\nNo channels created, deleted or moved. Permissions and messages unchanged.",ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="setup_team_chat", description="Create missing private R6 and CS2 team text chats without changing existing channels")
@@ -1282,7 +1329,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
                 missing.append(f"{category_name}/{name}")
                 continue
             channel = matches[0]
-            target = CHANNEL_THEME.get(name, name) if themed else name
+            target = CHANNEL_THEME.get(name, name) if themed else ("team-operations" if name=="scrim-scheduling" else name)
             if not theme_equal(channel.name, target):
                 changes.append((channel, target))
     if problems:
