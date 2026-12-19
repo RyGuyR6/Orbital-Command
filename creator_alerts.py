@@ -322,3 +322,38 @@ def register_creator_alerts(bot, channel_named, guild_id):
             return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         await interaction.followup.send(await scan(interaction.guild), ephemeral=True)
+
+    @bot.tree.command(name="post_creator_help", description="Post the branded OEC creator alert guide in this or another text channel")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(channel="Optional destination; defaults to the current text channel")
+    async def post_creator_help(interaction: discord.Interaction, channel: discord.TextChannel = None):
+        if not is_admin(interaction):
+            return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+        target = channel or interaction.channel
+        if not isinstance(target, discord.TextChannel):
+            return await interaction.response.send_message("Choose a text channel.", ephemeral=True)
+        guild = interaction.guild
+        if target.guild.id != guild.id:
+            return await interaction.response.send_message("Choose a channel in OEC.", ephemeral=True)
+        live = channel_named(guild, "going-live")
+        videos = channel_named(guild, "content-drops")
+        chat = channel_named(guild, "creator-chat")
+        live_label = live.mention if live else "the going-live channel"
+        videos_label = videos.mention if videos else "the content-drops channel"
+        chat_label = chat.mention if chat else "the creator chat"
+        embed = discord.Embed(
+            title="📡 BROADCAST STATION • CREATOR GUIDE",
+            description="**Share your content with the Orbit.**\nWant Orbital Command to automatically announce your content? Here's how to get connected.",
+            color=0x00AAFF,
+        )
+        embed.add_field(name="🟣 Twitch", value=f"Share your public Twitch channel link or username. When you go live, a notification will appear in {live_label}.", inline=False)
+        embed.add_field(name="🔴 YouTube", value=f"Share your channel ID (starts with UC) or your channel ID URL. New video announcements appear in {videos_label}.\n[Find your YouTube channel ID](https://support.google.com/youtube/answer/3250431)", inline=False)
+        embed.add_field(name="🚀 Get connected", value=f"Post your platform and public channel link in {chat_label}, then ask OEC staff to add you to the alert system.", inline=False)
+        embed.add_field(name="🛡️ How it works", value="Alerts check every five minutes. Already-announced streams and videos are remembered to avoid duplicate alerts. Never share passwords, tokens or API keys.", inline=False)
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(text="ORBITAL ESPORTS • Broadcast Station")
+        await interaction.response.defer(ephemeral=True)
+        await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.followup.send(f"Creator guide posted in {target.mention}.", ephemeral=True)
+
