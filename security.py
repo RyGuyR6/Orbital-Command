@@ -33,6 +33,13 @@ def query(sql, params=()):
             actor INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL, created INTEGER NOT NULL,
             channel INTEGER, resolved_by INTEGER, resolved_at INTEGER, resolution TEXT)""")
         conn.execute("CREATE INDEX IF NOT EXISTS cases_target ON moderation_cases(guild, target, id)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS member_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, reporter INTEGER NOT NULL,
+            target INTEGER NOT NULL, reason TEXT NOT NULL, created INTEGER NOT NULL,
+            channel INTEGER, status TEXT NOT NULL DEFAULT 'open',
+            reviewer INTEGER, reviewed INTEGER, resolution TEXT)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS reports_reporter ON member_reports(guild, reporter, created)")
+        conn.execute("CREATE INDEX IF NOT EXISTS reports_queue ON member_reports(guild, status, id)")
         cursor = conn.execute(sql, params)
         return cursor.fetchall() if cursor.description else cursor.lastrowid
 
@@ -53,6 +60,25 @@ def create_case(guild, target, actor, action, reason, channel=None):
 
 def clean_reason(reason):
     return reason.strip()[:500]
+
+
+def submit_report(guild, reporter, target, reason, channel, now=None):
+    """Limit each member to three reports per ten minutes, atomically."""
+    now = int(time.time()) if now is None else now
+    rows = query("""INSERT INTO member_reports(guild,reporter,target,reason,created,channel)
+        SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM member_reports
+        WHERE guild=? AND reporter=? AND created>?) < 3 RETURNING id""",
+        (guild, reporter, target, reason[:1000], now, channel, guild, reporter, now - 600))
+    return rows[0][0] if rows else None
+
+
+def review_report(guild, report_id, reviewer, status, reason):
+    if status not in ("resolved", "dismissed"):
+        raise ValueError("Invalid report status")
+    rows = query("""UPDATE member_reports SET status=?,reviewer=?,reviewed=?,resolution=?
+        WHERE guild=? AND id=? AND status='open' AND reporter<>? AND target<>? RETURNING id""",
+        (status, reviewer, int(time.time()), reason[:500], guild, report_id, reviewer, reviewer))
+    return bool(rows)
 
 
 class SpamTracker:
@@ -146,13 +172,20 @@ def register_security(bot, guild_id, staff_names, channel_named):
         for member in guild.members:
             if not member.bot and not staff(member) and channel.permissions_for(member).view_channel:
                 return None
+        counts = Counter(role.name for role in guild.roles)
         for role in guild.roles:
-            if role.is_default() or role.is_bot_managed() or role.permissions.administrator or role.name in staff_names:
+            trusted_staff_role = role.name in staff_names and counts[role.name] == 1 and not role.managed
+            if role.is_default() or role.is_bot_managed() or role.permissions.administrator or trusted_staff_role:
                 continue
             if channel.permissions_for(role).view_channel:
                 return None
         for target, overwrite in channel.overwrites.items():
-            if isinstance(target, discord.Member) and not target.bot and not staff(target) and overwrite.view_channel is True:
+            if overwrite.view_channel is not True:
+                continue
+            if isinstance(target, discord.Member):
+                if not target.bot and not staff(target):
+                    return None
+            elif not isinstance(target, discord.Role):
                 return None
         return channel
 
@@ -299,6 +332,60 @@ def register_security(bot, guild_id, staff_names, channel_named):
         posted = await log_event(interaction.guild, f"🛡️ Warning #{case_id} resolved by `{interaction.user.id}`: {reason}")
         await interaction.followup.send(f"Warning #{case_id} resolved; original record retained." + ("" if posted else " Private log unavailable."), ephemeral=True)
 
+    @bot.tree.command(name="report_member", description="Privately report a member or community safety concern to OEC admins")
+    async def report_member(interaction: discord.Interaction, member: discord.Member, reason: str):
+        if interaction.guild_id != guild_id or not isinstance(interaction.user, discord.Member) or interaction.user.bot:
+            return await deny(interaction, "This command is for members of OEC.")
+        reason = reason.strip()
+        if member.id == interaction.user.id or member.bot:
+            return await deny(interaction, "Choose another human member.")
+        if not 10 <= len(reason) <= 1000:
+            return await deny(interaction, "Describe the concern in 10–1000 characters. Include relevant context or a Discord message link if available.")
+        await interaction.response.defer(ephemeral=True)
+        report_id = submit_report(guild_id, interaction.user.id, member.id, reason, interaction.channel_id)
+        if report_id is None:
+            return await interaction.followup.send("Report limit reached (3 per 10 minutes). Please wait before submitting another.", ephemeral=True)
+        await interaction.followup.send(f"Your report #{report_id} was saved for administrator review. No automatic punishment was applied. Use /my_reports to check its status. Administrators with database or backup access may also access submitted reports.", ephemeral=True)
+        await log_event(interaction.guild, "📬 A new private member report is waiting for administrator review. Admins can use /reports.")
+
+    @bot.tree.command(name="my_reports", description="Privately check the status of your submitted reports")
+    async def my_reports(interaction: discord.Interaction):
+        if interaction.guild_id != guild_id or not isinstance(interaction.user, discord.Member):
+            return await deny(interaction, "This command is for OEC members.")
+        rows = query("SELECT id,status,created FROM member_reports WHERE guild=? AND reporter=? ORDER BY id DESC LIMIT 20",
+                     (guild_id, interaction.user.id))
+        lines = [f"Report #{rid} — {status} · <t:{created}:d>" for rid, status, created in rows]
+        await interaction.response.send_message("\n".join(lines) or "You have not submitted any reports.", ephemeral=True, allowed_mentions=allowed_mentions)
+
+    @bot.tree.command(name="reports", description="Review private open or closed member reports as an administrator")
+    @app_commands.default_permissions(administrator=True)
+    async def reports(interaction: discord.Interaction, status: Literal["open", "resolved", "dismissed"] = "open"):
+        if not await require(interaction, admin=True):
+            return
+        rows = query("""SELECT id,reporter,target,reason,created,channel,status,reviewer,resolution
+            FROM member_reports WHERE guild=? AND status=? AND reporter<>? AND target<>?
+            ORDER BY id DESC LIMIT 30""", (guild_id, status, interaction.user.id, interaction.user.id))
+        if not rows:
+            return await interaction.response.send_message("No matching reports available for your review.", ephemeral=True)
+        lines = []
+        for rid, reporter, target, reason, created, channel, state, reviewer, resolution in rows:
+            stamp = datetime.fromtimestamp(created, timezone.utc).isoformat()
+            lines.append(f"Report #{rid} | {state} | {stamp}\nReporter ID: {reporter} | Target ID: {target} | Channel ID: {channel}\n{reason}" +
+                         (f"\nReviewed by {reviewer}: {resolution}" if reviewer else ""))
+        await interaction.response.send_message(f"{len(rows)} reports. Confidential — do not share this file. Reports involving you are excluded.", file=discord.File(BytesIO("\n\n".join(lines).encode()), filename="oec-private-reports.txt"), ephemeral=True)
+
+    @bot.tree.command(name="resolve_report", description="Close a report with an administrator review note")
+    @app_commands.default_permissions(administrator=True)
+    async def resolve_report(interaction: discord.Interaction, report_id: int, outcome: Literal["resolved", "dismissed"], reason: str):
+        if not await require(interaction, admin=True):
+            return
+        reason = clean_reason(reason)
+        if not reason or not 1 <= report_id <= 2**63 - 1:
+            return await deny(interaction, "Provide a valid report ID and review note.")
+        if not review_report(guild_id, report_id, interaction.user.id, outcome, reason):
+            return await deny(interaction, "No eligible open report. You cannot review reports you filed or that concern you.")
+        await interaction.response.send_message(f"Report #{report_id} marked {outcome}. The review note is private. No punishment was applied by this command.", ephemeral=True)
+
     @bot.tree.command(name="security_config", description="Choose off, report-only monitor, or automatic spam timeouts")
     @app_commands.default_permissions(administrator=True)
     async def security_config(interaction: discord.Interaction, mode: Literal["off", "monitor", "enforce"]):
@@ -323,9 +410,10 @@ def register_security(bot, guild_id, staff_names, channel_named):
             return
         total = query("SELECT COUNT(*) FROM moderation_cases WHERE guild=?", (guild_id,))[0][0]
         warnings = query("SELECT COUNT(*) FROM moderation_cases WHERE guild=? AND action='warning' AND resolved_at IS NULL", (guild_id,))[0][0]
+        open_reports = query("SELECT COUNT(*) FROM member_reports WHERE guild=? AND status='open'", (guild_id,))[0][0]
         storage = "persistent volume configured" if os.getenv("RAILWAY_VOLUME_MOUNT_PATH") else "no Railway volume detected; verify storage before redeploy"
         await interaction.response.send_message(
-            f"🛰️ Security: **{current_mode()}**\nCases: {total} | Open warnings: {warnings}\nPrivate mod-log: {'ready' if mod_channel(interaction.guild) else 'unavailable — check permissions'}\nStorage: {storage}\nTriggers: 8 distinct user mentions; 12 messages/10s; 5 identical messages/12s; 8 joins/30s (alert only).",
+            f"🛰️ Security: **{current_mode()}**\nCases: {total} | Open warnings: {warnings} | Open reports: {open_reports}\nPrivate mod-log: {'ready' if mod_channel(interaction.guild) else 'unavailable — check permissions'}\nStorage: {storage}\nTriggers: 8 distinct user mentions; 12 messages/10s; 5 identical messages/12s; 8 joins/30s (alert only).",
             ephemeral=True)
 
     @bot.tree.command(name="security_audit", description="Read-only review of privileged roles and sensitive logging access")
