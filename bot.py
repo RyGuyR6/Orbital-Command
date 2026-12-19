@@ -271,40 +271,6 @@ async def permissions_audit(interaction: discord.Interaction):
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(name="warn", description="Record a staff warning for a member")
-@app_commands.describe(member="Member to warn", reason="Reason for the warning")
-async def warn(interaction: discord.Interaction, member: discord.Member, reason: str):
-    if not interaction.guild or not await require_staff(interaction):
-        return
-    await send_log(interaction.guild, "mod-logs", f"⚠️ {member.mention} warned by {interaction.user.mention}: {reason}")
-    await interaction.response.send_message(f"Warning recorded for {member.mention}.", ephemeral=True)
-
-
-@bot.tree.command(name="timeout", description="Temporarily timeout a member")
-@app_commands.describe(member="Member to timeout", minutes="Duration from 1 to 10080 minutes", reason="Reason")
-async def timeout_member(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 10080], reason: str):
-    if not interaction.guild or not await require_staff(interaction):
-        return
-    try:
-        await member.timeout(timedelta(minutes=minutes), reason=f"{interaction.user}: {reason}")
-    except discord.Forbidden:
-        return await interaction.response.send_message("I cannot timeout that member. Check my role position and permissions.", ephemeral=True)
-    await send_log(interaction.guild, "mod-logs", f"⏳ {member.mention} timed out for {minutes}m by {interaction.user.mention}: {reason}")
-    await interaction.response.send_message(f"Timed out {member.mention} for {minutes} minutes.", ephemeral=True)
-
-
-@bot.tree.command(name="purge", description="Delete recent messages from this channel")
-async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
-    if not interaction.guild or not await require_staff(interaction):
-        return
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return await interaction.response.send_message("Use this in a text channel.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    deleted = await interaction.channel.purge(limit=amount)
-    await interaction.followup.send(f"Deleted {len(deleted)} messages.", ephemeral=True)
-
-
-
 OEC_ROLE_MIGRATION = {
     "Owner": "OEC Owner",
     "Admin": "OEC Executive",
@@ -1461,6 +1427,10 @@ for label, category_name in TEAM_CATEGORIES.items():
         (f"{label.lower()}-scrims", "text"), (f"{label} Team Voice", "voice"),
     )
 register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
+
+
+from security import register_security
+register_security(bot, LOBBY_GUILD, STAFF_ROLES, channel_named)
 
 
 token = os.getenv("DISCORD_TOKEN")
