@@ -266,6 +266,65 @@ async def migrate_staff(interaction: discord.Interaction, apply: bool = False):
     await interaction.followup.send(f"Added {added} staff role assignments.", ephemeral=True)
 
 
+
+@bot.tree.command(name="archive_legacy", description="Preview or archive channels outside the new OEC layout")
+@app_commands.default_permissions(administrator=True)
+async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    channels = await guild.fetch_channels()
+    layout_names = {name for name, _ in LAYOUT}
+    categories = [c for c in channels if isinstance(c, discord.CategoryChannel)]
+    keep = {c.id for c in categories if c.name in layout_names}
+    if len(keep) != len(layout_names) or {c.name for c in categories if c.id in keep} != layout_names:
+        return await interaction.followup.send("Expected exactly one of each new OEC category. Check the layout first.", ephemeral=True)
+    archives = [c for c in categories if c.name.startswith("OEC LEGACY ARCHIVE ")]
+    archived = {c.id for c in archives}
+    candidates = [
+        c for c in channels if not isinstance(c, discord.CategoryChannel)
+        and c.category_id not in keep | archived
+    ]
+    targets = [c for c in candidates if isinstance(c, (discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel))]
+    unsupported = [c for c in candidates if c not in targets]
+    if not apply:
+        from io import BytesIO
+        lines = [f"{c.category.name if c.category else '(uncategorized)'} / {c.name} ({c.id})" for c in targets]
+        lines.extend(f"Unsupported, review manually: {c.name} ({c.id})" for c in unsupported)
+        return await interaction.followup.send(
+            f"{len(targets)} channels ready to archive. Discord administrators retain access.",
+            file=discord.File(BytesIO(("\n".join(lines) or "No legacy channels found.").encode()), filename="oec-archive-preview.txt"),
+            ephemeral=True,
+        )
+    permissions = guild.me.guild_permissions
+    if not (permissions.manage_channels and permissions.manage_roles):
+        return await interaction.followup.send("Orbital Command needs Manage Channels and Manage Roles.", ephemeral=True)
+    overwrites = {guild.default_role: discord.PermissionOverwrite(
+        view_channel=False, send_messages=False, send_messages_in_threads=False, connect=False,
+    )}
+    category = None
+    moved = 0
+    try:
+        for channel in targets:
+            if moved % 45 == 0:
+                used_names = {c.name for c in categories}
+                number = 1
+                while f"OEC LEGACY ARCHIVE {number}" in used_names:
+                    number += 1
+                category = await guild.create_category(f"OEC LEGACY ARCHIVE {number}", overwrites=overwrites, reason="OEC legacy archive")
+                categories.append(category)
+            await channel.edit(category=category, sync_permissions=True, reason="OEC legacy archive")
+            moved += 1
+    except discord.HTTPException as error:
+        log.exception("OEC archive stopped")
+        return await interaction.followup.send(f"Archived {moved} channels before Discord stopped the move (code {error.code}). Rerun the preview to see what remains.", ephemeral=True)
+    await interaction.followup.send(
+        f"Archived {moved} channels. {len(unsupported)} unsupported channels need manual review. Old category containers still exist.",
+        ephemeral=True,
+    )
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
