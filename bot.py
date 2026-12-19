@@ -723,6 +723,123 @@ async def setup_oec_admins(interaction: discord.Interaction):
     await interaction.followup.send("Administrator is enabled for OEC Owner and OEC Executive.", ephemeral=True)
 
 
+# OEC role ordering: preview first, explicit confirmation, positions only.
+OEC_ROLE_ORDER = (
+    "OEC Owner", "OEC Executive", "OEC Management", "OEC Staff",
+    "Team Captain", "R6 Team", "CS2 Team", "Content Creator",
+    "CS2", "R6", "HELLDIVERS", "Valorant", "Zomboid",
+    "Bots", "Community Member",
+)
+
+
+async def oec_role_order_plan(interaction):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        raise ValueError("Only OEC administrators can preview role ordering.")
+    roles = sorted(await guild.fetch_roles(), reverse=True)
+    by_name = {}
+    for role in roles:
+        by_name.setdefault(role.name, []).append(role)
+    for name in (*OEC_ROLE_ORDER, "Owner", "Orbital Command"):
+        if len(by_name.get(name, [])) != 1:
+            raise ValueError(f"Expected exactly one {name} role. No changes made.")
+    top = by_name["Orbital Command"][0]
+    legacy = by_name["Owner"][0]
+    if guild.me is None or not guild.me.guild_permissions.manage_roles or guild.me.top_role.id != top.id or not legacy > top:
+        raise ValueError("Orbital Command must have Manage Roles, below Owner and above all roles to reorder.")
+    selected = [by_name[name][0] for name in OEC_ROLE_ORDER]
+    if any(role.managed or role.is_default() or role >= top for role in selected):
+        raise ValueError("A planned role is managed or above Orbital Command. No changes made.")
+    selected_ids = {role.id for role in selected}
+    slots = [i for i, role in enumerate(roles) if role.id in selected_ids]
+    proposed = list(roles)
+    for slot, role in zip(slots, selected):
+        proposed[slot] = role
+    # Use the current positions of the selected slots; refuse ambiguous positions.
+    target_positions = [roles[i].position for i in slots]
+    if len(set(target_positions)) != len(target_positions) or any(
+        role.position in target_positions for role in roles if role.id not in selected_ids
+    ):
+        raise ValueError("Discord reports overlapping role positions. No changes made; an owner must reorder manually.")
+    changes = {role: pos for role, pos in zip(selected, target_positions) if role.position != pos}
+    # A fresh snapshot catches role changes, including permissions, before confirmation.
+    signature = tuple((r.id, r.position, r.name, r.permissions.value, r.managed) for r in roles)
+    return roles, proposed, selected, changes, signature
+
+
+class OECOrderConfirmation(discord.ui.View):
+    def __init__(self, author_id, signature):
+        super().__init__(timeout=180)
+        self.author_id = author_id
+        self.signature = signature
+
+    @discord.ui.button(label="Apply role order", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("Open your own preview to confirm.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        if self.is_finished():
+            return await interaction.followup.send("Preview expired. Run the command again.", ephemeral=True)
+        self.stop()
+        try:
+            roles, proposed, selected, changes, signature = await oec_role_order_plan(interaction)
+            if signature != self.signature:
+                raise ValueError("Roles changed since the preview. Run the command again.")
+            guild = interaction.guild
+            actor = await guild.fetch_member(interaction.user.id)
+            actor_ids = {r.id for r in actor.roles}
+            actor_top = next((r for r in roles if r.id in actor_ids), guild.default_role)
+            if actor.id != guild.owner_id and (not actor.guild_permissions.administrator or any(r >= actor_top for r in selected)):
+                raise ValueError("The server owner or an administrator above every planned role must approve this change.")
+            if not changes:
+                return await interaction.edit_original_response(content="Roles are already in the requested order.", view=None)
+            await guild.edit_role_positions(positions=changes, reason=f"OEC role order approved by {actor.id}")
+            after = sorted(await guild.fetch_roles(), reverse=True)
+            desired_ids = [r.id for r in selected]
+            actual_ids = [r.id for r in after if r.id in set(desired_ids)]
+            old_ids = [r.id for r in roles if r.id not in set(desired_ids)]
+            actual_other = [r.id for r in after if r.id not in set(desired_ids)]
+            same_perms = {r.id: r.permissions.value for r in roles} == {r.id: r.permissions.value for r in after}
+            if actual_ids != desired_ids or actual_other != old_ids or not same_perms:
+                result = "Discord accepted the update, but verification found a difference. Review the current role list before retrying."
+            else:
+                result = "Role order verified. No roles, permission bits, or member assignments were edited."
+            await interaction.edit_original_response(content=result, view=None)
+        except ValueError as error:
+            await interaction.edit_original_response(content=str(error), view=None)
+        except discord.HTTPException as error:
+            await interaction.edit_original_response(content=f"Discord returned error {error.code}. Review the live role list before retrying.", view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("Only the preview author can cancel.", ephemeral=True)
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled. No roles changed.", view=None)
+
+
+@bot.tree.command(name="reorder_oec_roles", description="Preview and confirm the recommended OEC role hierarchy")
+@app_commands.default_permissions(administrator=True)
+async def reorder_oec_roles(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        roles, proposed, selected, changes, signature = await oec_role_order_plan(interaction)
+    except ValueError as error:
+        return await interaction.followup.send(str(error), ephemeral=True)
+    except discord.HTTPException:
+        return await interaction.followup.send("Discord role inventory unavailable. No changes made.", ephemeral=True)
+    if not changes:
+        return await interaction.followup.send("The editable OEC roles are already in the recommended order.", ephemeral=True)
+    lines = [f"{i}. {discord.utils.escape_markdown(role.name)}" for i, role in enumerate(proposed, 1)]
+    await interaction.followup.send(
+        "**Proposed role hierarchy (top to bottom)**\n" + "\n".join(lines)
+        + "\n\nOnly role positions change. Managed integrations and protected roles are not explicitly moved. "
+        "The server owner or an administrator above every planned role must confirm.",
+        view=OECOrderConfirmation(interaction.user.id, signature), ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 @bot.tree.command(name="audit_bot_access", description="Review which Discord roles grant administrator access to bots")
 @app_commands.default_permissions(administrator=True)
 async def audit_bot_access(interaction: discord.Interaction):
