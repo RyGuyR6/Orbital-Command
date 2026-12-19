@@ -720,6 +720,39 @@ async def audit_game_roles(interaction: discord.Interaction):
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+@bot.tree.command(name="normalize_game_roles", description="Preview or clear server permissions from gaming interest roles")
+@app_commands.default_permissions(administrator=True)
+async def normalize_game_roles(interaction: discord.Interaction, apply: bool = False):
+    guild = interaction.guild
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    results = []
+    for name in GAME_ROLE_NAMES:
+        matches = [r for r in guild.roles if r.name.casefold() == name.casefold()]
+        if len(matches) != 1 or not matches[0].is_assignable():
+            results.append(f"{name}: skipped (missing, duplicate or unassignable)")
+            continue
+        role = matches[0]
+        if any(any(v is True for _, v in ch.overwrites_for(role)) for ch in guild.channels):
+            results.append(f"{name}: skipped (channel access grants require review)")
+            continue
+        count = sum(1 for _, enabled in role.permissions if enabled)
+        if not count:
+            results.append(f"{name}: already clean")
+            continue
+        if not apply:
+            results.append(f"{name}: would clear {count} server permissions")
+            continue
+        try:
+            await role.edit(permissions=discord.Permissions.none(), reason="Administrator-approved OEC interest role normalization")
+            results.append(f"{name}: cleared {count} server permissions")
+        except discord.HTTPException:
+            results.append(f"{name}: failed to update")
+    note = "Preview only. Verify ordinary member text and voice access before applying." if not apply else "Memberships and channel overrides were not edited. Verify ordinary member access."
+    await interaction.followup.send(note + "\n" + "\n".join(results), ephemeral=True)
+
+
 @bot.tree.error
 async def command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     log.exception("Application command failed", exc_info=error)
