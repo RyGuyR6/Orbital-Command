@@ -441,8 +441,8 @@ async def setup_archive_access(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def setup_oec_admins(interaction: discord.Interaction):
     guild = interaction.guild
-    if guild is None or guild.id != 1067377543629508618 or interaction.user.id != guild.owner_id:
-        return await interaction.response.send_message("Only the OEC server owner can run this command.", ephemeral=True)
+    if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message("Only OEC Discord administrators can run this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     me = guild.me
     if me is None or not me.guild_permissions.administrator:
@@ -453,6 +453,8 @@ async def setup_oec_admins(interaction: discord.Interaction):
         matches = [role for role in roles if role.name == name]
         if len(matches) != 1 or matches[0].managed or matches[0] >= me.top_role:
             return await interaction.followup.send(f"Expected one editable {name} role below Orbital Command.", ephemeral=True)
+        if interaction.user.id != guild.owner_id and matches[0] >= interaction.user.top_role:
+            return await interaction.followup.send(f"{name} must be below your highest role.", ephemeral=True)
         targets.append(matches[0])
     for role in targets:
         permissions = role.permissions
@@ -460,7 +462,7 @@ async def setup_oec_admins(interaction: discord.Interaction):
             continue
         permissions.administrator = True
         try:
-            await role.edit(permissions=permissions, reason=f"OEC Administrator transfer requested by server owner {interaction.user.id}")
+            await role.edit(permissions=permissions, reason=f"OEC Administrator transfer requested by administrator {interaction.user.id}")
         except discord.HTTPException as error:
             return await interaction.followup.send(
                 f"Stopped at {role.name} (Discord code {error.code}). The command can be rerun after correction.",
