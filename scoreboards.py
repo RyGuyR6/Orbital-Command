@@ -596,3 +596,83 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         except discord.HTTPException as error:
             return await interaction.followup.send(f"Announcement failed (Discord code {error.code}).",ephemeral=True)
         await interaction.followup.send(f"Coming-soon announcement posted in {channel.mention}. Recognition remains disabled.",ephemeral=True,allowed_mentions=mentions)
+
+    # Historical screenshot import is deliberately separate from paid recognition.
+    import_lock=asyncio.Lock()
+    import_prefix="OEC historical scoreboard source:"
+
+    @bot.tree.command(name="import_r6_scoreboards",description="Preview or copy historical R6 scoreboard screenshots into private match-results")
+    @app_commands.default_permissions(administrator=True)
+    async def import_r6_scoreboards(interaction:discord.Interaction,source:discord.TextChannel,apply:bool=False):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can import historical scoreboards.")
+        guild=interaction.guild
+        # Accept the legacy exact name or its emoji-prefixed equivalent.
+        if source.guild.id!=guild_id or channel_key(source.name).split("・")[-1].strip()!="scoreboard":
+            return await deny(interaction,"Select the original #scoreboard text channel. Nothing copied.")
+        if import_lock.locked():
+            return await deny(interaction,"Another scoreboard import is running. Try again later.")
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        async with import_lock:
+            copied=0
+            skipped=0
+            non_image=0
+            pending=0
+            try:
+                target=private_channel(guild,"R6","match-results")
+                if target is None or target.id==source.id or not guild.me:
+                    return await interaction.followup.send("R6 match-results is missing or not private. Nothing copied.",ephemeral=True)
+                source_perms=source.permissions_for(guild.me)
+                target_perms=target.permissions_for(guild.me)
+                if not (source_perms.view_channel and source_perms.read_message_history and target_perms.read_message_history and target_perms.attach_files):
+                    return await interaction.followup.send("Orbital Command needs history access to both channels and Attach Files in match-results. Nothing copied.",ephemeral=True)
+                existing=set()
+                async for message in target.history(limit=None):
+                    if not bot.user or message.author.id!=bot.user.id:
+                        continue
+                    for embed in message.embeds:
+                        marker=embed.footer.text or ""
+                        if marker.startswith(import_prefix):
+                            existing.add(marker)
+                batch=[]
+                async for message in source.history(limit=None,oldest_first=True):
+                    images=[a for a in message.attachments if (a.content_type or "").startswith("image/") or a.filename.lower().endswith((".png",".jpg",".jpeg",".webp",".gif",".bmp",".avif"))]
+                    if not images:
+                        non_image+=1
+                        continue
+                    marker=f"{import_prefix}{source.id}/{message.id}"
+                    if marker in existing:
+                        skipped+=1
+                        continue
+                    pending+=1
+                    if len(batch)<25:
+                        batch.append((message,images,marker))
+                summary=f"Source: {source.mention}\nDestination: {target.mention}\nScreenshot posts remaining: {pending}\nPreviously imported: {skipped}\nPosts without image attachments (not imported): {non_image}"
+                if not apply:
+                    return await interaction.followup.send(summary+"\nPreview only — nothing copied. Run again with apply:True to import up to 25 oldest remaining posts.",ephemeral=True,allowed_mentions=mentions)
+                for message,images,marker in batch:
+                    # Recheck the same private destination before each send.
+                    if private_channel(guild,"R6","match-results")!=target:
+                        raise RuntimeError("Destination privacy check changed")
+                    if any(a.size>guild.filesize_limit for a in images):
+                        raise ValueError(f"Source post {message.id} exceeds the server attachment size limit.")
+                    files=[]
+                    try:
+                        for attachment in images:
+                            files.append(await attachment.to_file())
+                        embed=discord.Embed(title="📸 R6 Historical Match Scoreboard",url=message.jump_url,
+                            description=message.content or None,color=colors["R6"],timestamp=message.created_at)
+                        embed.add_field(name="Originally submitted by",value=f"{discord.utils.escape_markdown(str(message.author))} (ID {message.author.id})",inline=False)
+                        embed.set_footer(text=marker)
+                        # Bot-authored historical copies do not trigger the AI listener.
+                        await target.send(embed=embed,files=files,allowed_mentions=mentions)
+                        copied+=1
+                    finally:
+                        for file in files:
+                            file.close()
+                remaining=pending-copied
+                await interaction.followup.send(f"Copied {copied} historical scoreboard posts into {target.mention}. Previously imported: {skipped}. Remaining: {remaining}. Posts without image attachments: {non_image}. Originals unchanged; no AI scans or official statistics created."+(" Run again with apply:True for the next batch." if remaining else ""),ephemeral=True,allowed_mentions=mentions)
+            except Exception as error:
+                log.exception("Historical R6 scoreboard import stopped after %s copies",copied)
+                await interaction.followup.send(f"Import stopped after {copied} successful copies ({type(error).__name__}). Originals unchanged. Re-run preview before retrying.",ephemeral=True,allowed_mentions=mentions)
+
