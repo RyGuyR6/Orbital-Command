@@ -290,6 +290,7 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 save_stats(connect,guild_id,self.result_id,self.member_id,interaction.user.id,changes)
             except (ValueError,sqlite3.Error) as error:
                 return await deny(interaction,str(error) if isinstance(error,ValueError) else "Database unavailable; no confirmed change.")
+            bot.dispatch("r6_player_stats_saved",guild_id,self.result_id)
             await interaction.response.send_message(f"Verified stats saved for <@{self.member_id}> on R6 result #{self.result_id}. Reopen Player Profile to view updates. Unknown metrics remain unreported.",ephemeral=True,allowed_mentions=mentions)
 
     class EntryView(discord.ui.View):
@@ -422,3 +423,13 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             except (discord.HTTPException,sqlite3.Error):
                 log.exception("R6 performance setup failed")
                 await interaction.followup.send("Setup failed; rerun to retry. No existing matches deleted.",ephemeral=True)
+
+    async def open_result_entry(interaction,result_id):
+        if not allowed(interaction,True):
+            return await deny(interaction,"Only R6 captains or administrators can enter stats.")
+        row=result_row(connect,guild_id,result_id)
+        if row is None:
+            return await deny(interaction,"Official R6 result not found.")
+        await interaction.response.send_message(f"Result #{result_id}: choose a roster player and open Scoreboard Stats. Use the same result for each player.",view=EntryView(interaction.user.id,[row],result_id),ephemeral=True,allowed_mentions=mentions)
+
+    return open_result_entry

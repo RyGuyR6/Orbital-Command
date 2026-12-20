@@ -1878,7 +1878,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         if not attendance_refresh.is_running():
             attendance_refresh.start()
 
-    from scoreboards import register_scoreboards
-    register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories)
     from r6_performance import register_r6_performance
-    register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on_roster,private_channel,unique_role)
+    open_r6_entry=register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on_roster,private_channel,unique_role)
+    from scoreboards import register_scoreboards
+    register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories,open_r6_entry)
