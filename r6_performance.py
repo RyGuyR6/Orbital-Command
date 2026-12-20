@@ -11,9 +11,9 @@ import discord
 from discord import app_commands
 
 log=logging.getLogger("orbital-command.r6-performance")
-BASIC=("rounds","kills","deaths","assists","kost","points","headshots")
+BASIC=("rounds","kills","deaths","assists","kost","points")
 ADVANCED=("opening_kills","opening_deaths","trade_kills","traded_deaths","plants","defuses","clutch_wins","clutch_attempts","survived","multikills")
-METRICS=BASIC+ADVANCED
+METRICS=BASIC+("headshots",)+ADVANCED  # Retain historical columns; no longer editable or displayed.
 
 def prepare(connect):
     conn=connect()
@@ -82,7 +82,7 @@ def parse_kost(raw):
     return value
 
 def validate(data):
-    for key in METRICS:
+    for key in BASIC:
         val=data.get(key)
         if key in ("rounds","kills","deaths","assists") and (type(val) is not int or val<0):
             raise ValueError("Rounds and K/D/A are required.")
@@ -94,14 +94,6 @@ def validate(data):
     rounds,kills,deaths=data["rounds"],data["kills"],data["deaths"]
     if not 1<=rounds<=999 or deaths>rounds or kills>rounds*5:
         raise ValueError("Check rounds, kills and deaths. Rounds must be 1–999; deaths cannot exceed rounds and kills cannot exceed five per round.")
-    caps={"headshots":kills,"opening_kills":min(kills,rounds),"opening_deaths":deaths,
-          "trade_kills":kills,"traded_deaths":deaths,"plants":rounds,"defuses":rounds,
-          "clutch_wins":rounds,"clutch_attempts":rounds,"survived":rounds-deaths,"multikills":min(rounds,kills//2)}
-    for key,cap in caps.items():
-        if data.get(key) is not None and data[key]>cap:
-            raise ValueError(f"{key.replace('_',' ').title()} exceeds the possible total ({cap}).")
-    if data.get("clutch_wins") is not None and data.get("clutch_attempts") is not None and data["clutch_wins"]>data["clutch_attempts"]:
-        raise ValueError("Clutch wins cannot exceed attempts.")
 
 def save_stats(connect,guild,result_id,member,editor,changes):
     with closing(prepare(connect)) as conn,conn:
@@ -112,7 +104,7 @@ def save_stats(connect,guild,result_id,member,editor,changes):
         row=conn.execute("SELECT * FROM r6_player_performance WHERE guild=? AND result_id=? AND member=?",(guild,result_id,member)).fetchone()
         before={k:row[k] for k in METRICS} if row else None
         data=dict(before) if before is not None else {k:None for k in METRICS}
-        if not set(changes)<=set(METRICS):
+        if not set(changes)<=set(BASIC):
             raise ValueError("Unknown metrics.")
         data.update(changes)
         validate(data)
@@ -143,17 +135,12 @@ def aggregate(rows):
         return (sum(r[key] for r in selected),len(selected))
     def ratio(num,den):
         return num/den if den else None
-    def paired(num,den):
-        selected=[r for r in rows if r[num] is not None and r[den] is not None]
-        return (sum(r[num] for r in selected),sum(r[den] for r in selected),len(selected))
     kost=[r for r in rows if r["kost"] is not None]
     kost_rounds=sum(r["rounds"] for r in kost)
     return {"n":n,"rounds":rounds,**totals,"kd":ratio(totals["kills"],totals["deaths"]),
         "kpr":ratio(totals["kills"],rounds),"dpr":ratio(totals["deaths"],rounds),"apr":ratio(totals["assists"],rounds),
         "kost":(ratio(sum(r["kost"]*r["rounds"] for r in kost),kost_rounds),len(kost)),
-        "opening":paired("opening_kills","opening_deaths"),"clutch":paired("clutch_wins","clutch_attempts"),
-        "hs":paired("headshots","kills"),"survival":paired("survived","rounds"),
-        **{key:known(key) for key in ("trade_kills","traded_deaths","plants","defuses","multikills","points")}}
+        "points":known("points")}
 
 def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on_roster,private_channel,unique_role):
     mentions=discord.AllowedMentions.none()
@@ -185,10 +172,6 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
         val,n=pair
         return f"{val}"+coverage(n,total) if n else "Not tracked"
 
-    def percent_pair(pair,total):
-        a,b,n=pair
-        return (f"{a/b*100:.1f}% ({a}/{b})"+coverage(n,total)) if n and b else ("No opportunities"+coverage(n,total) if n else "Not tracked")
-
     def profile(guild,member,days):
         rows=performance_rows(connect,guild.id,days,member.id)
         stat=aggregate(rows)
@@ -200,11 +183,7 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             return embed
         embed.add_field(name="Fragging",value=f"K/D/A: **{stat['kills']}/{stat['deaths']}/{stat['assists']}**\nK/D: **{fmt_rate(stat['kd'])}** · Diff: **{stat['kills']-stat['deaths']:+}**\nKPR {fmt_rate(stat['kpr'])} · DPR {fmt_rate(stat['dpr'])} · APR {fmt_rate(stat['apr'])}",inline=False)
         kost,kn=stat["kost"]
-        embed.add_field(name="Consistency & aim",value=f"KOST: **{fmt_rate(kost,1)+'%' if kost is not None else 'Not tracked'}**"+(coverage(kn,n) if kn else "")+f"\nSurvival: {percent_pair(stat['survival'],n)}\nHeadshot rate: {percent_pair(stat['hs'],n)}\nMulti-kill rounds: {count_fmt(stat['multikills'],n)}",inline=False)
-        ok,od,on=stat["opening"]
-        entry=f"{ok}–{od} ({ok-od:+})"+coverage(on,n) if on else "Not tracked"
-        embed.add_field(name="Entry & trades",value=f"Opening K/D: {entry}\nOpening success: {percent_pair((ok,ok+od,on),n)}\nTrade kills: {count_fmt(stat['trade_kills'],n)}\nDeaths traded: {count_fmt(stat['traded_deaths'],n)}",inline=False)
-        embed.add_field(name="Clutch & objective",value=f"Clutch success: {percent_pair(stat['clutch'],n)}\nPlants: {count_fmt(stat['plants'],n)} · Defuses: {count_fmt(stat['defuses'],n)}\nScoreboard points: {count_fmt(stat['points'],n)}",inline=False)
+        embed.add_field(name="Scoreboard",value=f"KOST: **{fmt_rate(kost,1)+'%' if kost is not None else 'Not tracked'}**"+(coverage(kn,n) if kn else "")+f"\nScoreboard points: {count_fmt(stat['points'],n)}",inline=False)
         recent=[f"#{r['result_id']} · {discord.utils.escape_markdown(r['map_name'][:40])} vs {discord.utils.escape_markdown(r['opponent'][:40])} — {r['kills']}/{r['deaths']}/{r['assists']}" for r in rows[:5]]
         embed.add_field(name="Recent verified entries",value="\n".join(recent)[:1024],inline=False)
         embed.set_footer(text="Manual captain verification • KOST weighted by recorded rounds (rounded input) • Unknown ≠ zero")
@@ -279,30 +258,19 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
         return "/".join(str(row[k]) if row[k] is not None else "-" for k in keys)
 
     class StatsModal(discord.ui.Modal):
-        def __init__(self,owner,result_id,member_id,advanced=False):
-            super().__init__(title="R6 | Advanced stats" if advanced else "R6 | Scoreboard stats",timeout=300)
-            self.owner,self.result_id,self.member_id,self.advanced=owner,result_id,member_id,advanced
+        def __init__(self,owner,result_id,member_id):
+            super().__init__(title="R6 | Scoreboard stats",timeout=300)
+            self.owner,self.result_id,self.member_id=owner,result_id,member_id
             row=stats_row(connect,guild_id,result_id,member_id)
             self.version=row["updated"] if row else None
             self.inputs=[]
-            if advanced:
-                definitions=[("Opening kills / deaths",("opening_kills","opening_deaths")),
-                             ("Trade kills / deaths traded",("trade_kills","traded_deaths")),
-                             ("Plants / defuses",("plants","defuses")),
-                             ("Clutch wins / attempts",("clutch_wins","clutch_attempts")),
-                             ("Survived / multi-kill rounds",("survived","multikills"))]
-                for name,keys in definitions:
-                    item=discord.ui.TextInput(label=name,default=group_text(row,keys),placeholder="e.g. 2/1 or -/- (unknown)",required=False,max_length=30)
-                    self.inputs.append((keys,item));self.add_item(item)
-            else:
-                definitions=[("Rounds played",("rounds",),True,"e.g. 12"),
-                             ("Kills / deaths / assists",("kills","deaths","assists"),True,"e.g. 10/5/3"),
-                             ("KOST percentage (optional)",("kost",),False,"e.g. 75"),
-                             ("Scoreboard points (optional)",("points",),False,"Unknown: blank"),
-                             ("Headshot kills (optional)",("headshots",),False,"Unknown: blank")]
-                for name,keys,required,placeholder in definitions:
-                    item=discord.ui.TextInput(label=name,default=group_text(row,keys) if len(keys)>1 else value_text(row,keys[0]),placeholder=placeholder,required=required,max_length=30)
-                    self.inputs.append((keys,item));self.add_item(item)
+            definitions=[("Rounds played",("rounds",),True,"e.g. 12"),
+                         ("Kills / deaths / assists",("kills","deaths","assists"),True,"e.g. 10/5/3"),
+                         ("KOST percentage (optional)",("kost",),False,"e.g. 75"),
+                         ("Scoreboard points (optional)",("points",),False,"Unknown: blank")]
+            for name,keys,required,placeholder in definitions:
+                item=discord.ui.TextInput(label=name,default=group_text(row,keys) if len(keys)>1 else value_text(row,keys[0]),placeholder=placeholder,required=required,max_length=30)
+                self.inputs.append((keys,item));self.add_item(item)
         async def on_submit(self,interaction):
             if not allowed(interaction,manage=True,owner=self.owner) or not roster_member(interaction.guild,self.member_id):
                 return await deny(interaction,"Only R6 captains or administrators may enter current roster statistics.")
@@ -310,14 +278,12 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 current=stats_row(connect,guild_id,self.result_id,self.member_id)
                 if (current["updated"] if current else None)!=self.version:
                     raise ValueError("Someone changed this entry. Reopen the form to avoid overwriting their changes.")
-                if self.advanced and current is None:
-                    raise ValueError("Save basic scoreboard stats first.")
                 changes={}
                 for keys,item in self.inputs:
                     if keys==("kost",):
                         vals=[parse_kost(item.value)]
                     elif len(keys)>1:
-                        vals=parse_group(item.value,len(keys),self.advanced)
+                        vals=parse_group(item.value,len(keys),False)
                     else:
                         vals=[parse_int(item.value,keys[0]!="rounds")]
                     changes.update(zip(keys,vals))
@@ -351,20 +317,15 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 await interaction.response.defer()
             users.callback=user_select
             self.add_item(users)
-        async def form(self,interaction,advanced):
+        async def form(self,interaction):
             if not allowed(interaction,True,self.owner):
                 return await deny(interaction)
             if not self.result_id or not self.member_id or not roster_member(interaction.guild,self.member_id) or not result_row(connect,guild_id,self.result_id):
                 return await deny(interaction,"Select a valid official R6 result and player first.")
-            if advanced and not stats_row(connect,guild_id,self.result_id,self.member_id):
-                return await deny(interaction,"Save basic scoreboard stats first.")
-            await interaction.response.send_modal(StatsModal(self.owner,self.result_id,self.member_id,advanced))
+            await interaction.response.send_modal(StatsModal(self.owner,self.result_id,self.member_id))
         @discord.ui.button(label="Scoreboard Stats",style=discord.ButtonStyle.primary,row=2)
         async def basic(self,interaction:discord.Interaction,button:discord.ui.Button):
-            await self.form(interaction,False)
-        @discord.ui.button(label="Advanced Metrics",style=discord.ButtonStyle.secondary,row=2)
-        async def advanced(self,interaction:discord.Interaction,button:discord.ui.Button):
-            await self.form(interaction,True)
+            await self.form(interaction)
 
     class OlderMatchModal(discord.ui.Modal):
         def __init__(self,owner):
@@ -382,7 +343,7 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 row=None
             if row is None:
                 return await deny(interaction,"That official R6 result was not found. Use Match History for its ID.")
-            await interaction.response.send_message(content="Select the player, then choose Scoreboard Stats or Advanced Metrics. Only enter verified values.",view=EntryView(self.owner,[row],rid),ephemeral=True,allowed_mentions=mentions)
+            await interaction.response.send_message(content="Select the player, then choose Scoreboard Stats. Only enter verified values.",view=EntryView(self.owner,[row],rid),ephemeral=True,allowed_mentions=mentions)
 
     class R6PerformancePanel(discord.ui.View):
         def __init__(self):
@@ -404,7 +365,7 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             rows=query(connect,"SELECT * FROM results WHERE guild=? AND team='R6' ORDER BY id DESC LIMIT 25",(guild_id,))
             if not rows:
                 return await deny(interaction,"Record or approve a match result first.")
-            await interaction.response.send_message("Select the official match result and player, then choose Scoreboard Stats. Once saved, Advanced Metrics is optional. Blank optional metrics mean unknown, not zero.",view=EntryView(interaction.user.id,rows),ephemeral=True,allowed_mentions=mentions)
+            await interaction.response.send_message("Select the official match result and player, then choose Scoreboard Stats. Blank optional metrics mean unknown, not zero.",view=EntryView(interaction.user.id,rows),ephemeral=True,allowed_mentions=mentions)
         @discord.ui.button(label="Find Older Match",style=discord.ButtonStyle.secondary,custom_id="oec:r6perf:older",row=1)
         async def older(self,interaction:discord.Interaction,button:discord.ui.Button):
             if not allowed(interaction,True):
@@ -429,10 +390,9 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             ch=private_channel(interaction.guild,"R6","match-results")
             if not ch or not ch.permissions_for(interaction.guild.me).read_message_history:
                 return await interaction.followup.send("Private R6 match-results is missing or inaccessible. No panel posted.",ephemeral=True)
-            embed=discord.Embed(title=title,description="Track verified performance across official R6 results. Select a player for their profile or view the current roster overview. Captains: record basic scoreboard data and optional round-tracked metrics.",color=color)
-            embed.add_field(name="Scoreboard",value="Rounds, K/D/A, K/D ratio, kills/deaths/assists per round, KOST (%), points and headshot kills if known.",inline=False)
-            embed.add_field(name="Advanced",value="Opening duels, trade kills and traded deaths, plants/defuses, clutch wins/attempts, rounds survived and multi-kill rounds.",inline=False)
-            embed.add_field(name="How to track",value="KOST = rounds with a kill, objective action, survival or traded death; count each qualifying round once. Opening K/D = first kill/death of each round. Use scoreboard or reviewed round/VOD data; enter '-' or leave optional values blank when unknown.",inline=False)
+            embed=discord.Embed(title=title,description="Track verified performance across official R6 results. Select a player for their profile or view the current roster overview. Captains: record verified scoreboard data. No round-by-round tracking required.",color=color)
+            embed.add_field(name="Scoreboard",value="Rounds, K/D/A, K/D ratio, kills/deaths/assists per round, KOST (%) and scoreboard points if known.",inline=False)
+            embed.add_field(name="How to track",value="Enter the scoreboard values and rounds played; leave KOST or points blank when unknown. No advanced round statistics are required.",inline=False)
             embed.set_footer(text="No AI or paid API • Manual verified player stats • Periods use result recording dates")
             try:
                 saved=query(connect,"SELECT message FROM r6_performance_panels WHERE guild=? AND channel=?",(guild_id,ch.id))
