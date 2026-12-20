@@ -5,7 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -54,6 +54,11 @@ def connect():
         CREATE TABLE IF NOT EXISTS roster_audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, team TEXT NOT NULL,
             member INTEGER NOT NULL, actor INTEGER NOT NULL, action TEXT NOT NULL, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS weekly_availability (
+            guild INTEGER NOT NULL, team TEXT NOT NULL, member INTEGER NOT NULL,
+            day TEXT NOT NULL, hours INTEGER NOT NULL CHECK(hours BETWEEN 0 AND 16777215),
+            updated INTEGER NOT NULL, PRIMARY KEY(guild,team,member,day));
+        CREATE INDEX IF NOT EXISTS weekly_availability_team ON weekly_availability(guild,team,day);
         CREATE INDEX IF NOT EXISTS roster_audit_team ON roster_audit(guild,team,id);
         CREATE INDEX IF NOT EXISTS events_schedule ON events(guild,team,status,starts);
         CREATE INDEX IF NOT EXISTS results_team ON results(guild,team,id);
@@ -195,6 +200,48 @@ def performance_snapshot(guild,team,now,days=None):
             "upcoming":{r["kind"]:r["n"] for r in upcoming}}
 
 
+
+def availability_week(offset=0, today=None):
+    if offset not in (0,1):
+        raise ValueError("Invalid week")
+    today=today or datetime.now(CENTRAL).date()
+    monday=today-timedelta(days=today.weekday())+timedelta(weeks=offset)
+    return [monday+timedelta(days=i) for i in range(7)]
+
+def availability_label(hour):
+    if hour==24:
+        return "midnight"
+    return f"{hour%12 or 12}{'am' if hour<12 else 'pm'}"
+
+def availability_ranges(mask):
+    ranges=[]
+    start=None
+    for hour in range(25):
+        selected=hour<24 and bool(mask&(1<<hour))
+        if selected and start is None:
+            start=hour
+        elif not selected and start is not None:
+            ranges.append(f"{availability_label(start)}–{availability_label(hour)}")
+            start=None
+    return ", ".join(ranges) or "Unavailable"
+
+def availability_mask(values):
+    if values==["none"]:
+        return 0
+    if not values or any(v not in tuple(str(i) for i in range(24)) for v in values):
+        raise ValueError("Select hours or Unavailable, not both.")
+    return sum(1<<int(v) for v in set(values))
+
+def availability_rows(guild,team,days):
+    return read("SELECT member,day,hours FROM weekly_availability WHERE guild=? AND team=? AND day BETWEEN ? AND ?",
+                (guild,team,days[0].isoformat(),days[-1].isoformat()))
+
+def availability_counts(roster,rows,day):
+    roster=set(roster)
+    submitted={r["member"]:r["hours"] for r in rows if r["member"] in roster and r["day"]==day.isoformat()}
+    counts=[sum(bool(mask&(1<<h)) for mask in submitted.values()) for h in range(24)]
+    return submitted,counts
+
 def register_competitive(bot, guild_id, team_categories, category_key, channel_key):
     mentions = discord.AllowedMentions.none()
     colors = {"R6": 0xE84B55, "CS2": 0x4389EA}
@@ -245,7 +292,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         categories = [cat for cat in guild.categories if category_key(cat.name) == team_categories[team]]
         if role is None or len(categories) != 1 or not guild.me:
             return None
-        found = [ch for ch in categories[0].text_channels if channel_key(ch.name) == logical]
+        found = [ch for ch in categories[0].text_channels if channel_key(ch.name) == logical or (logical=='weekly-availability' and ch.name.replace('\ufe0f','').split('・',1)[-1]=='weekly-availability')]
         if len(found) != 1:
             return None
         channel = found[0]
@@ -1210,6 +1257,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         ("team-updates","📡・team-updates",0,"Team Updates","Official captain and management announcements. Check for roster changes, practice priorities, availability requirements and important team notices."),
         ("team-roster","📋・team-roster",0,"Team Roster","View the live competitive roster, captains, coaches, players and substitutes. Administrators can add, remove or change roster positions from the button menu. Contact a captain about corrections."),
         ("scrim-scheduling","📅・team-schedule",0,"Scheduling","Captains and administrators: use Schedule Scrim or Schedule Match to publish an event. Enter the opponent, Central date/time and optional details. Players: RSVP Going, Maybe or Unavailable on the event post; responses can change until start. Use Upcoming Events for attendance and cancellation controls."),
+        ("weekly-availability","📆・weekly-availability",0,"Weekly Availability","Players: select this week or next week, then a day and all available one-hour blocks in Central Time. Select Unavailable if you cannot play that day. Captains: open the roster overview to identify overlapping hours and missing responses. Weekly availability does not RSVP you to an event."),
         ("scrim-central","🎯・scrim-central",0,"Scrim Central","Coordinate practice opponents, availability, maps and server details. Once an opponent and time are confirmed, publish the official event in team-schedule. Keep scheduling discussion here and RSVPs on the event itself."),
         ("strategy-room","🧠・strategy-room",0,"Strategy Room","Share map plans, defaults, setups, utility, operator/role assignments, counters and practice objectives. Use threads for individual maps or tactics; keep opponent scouting and playbooks private."),
         ("vod-review","🎥・vod-review",0,"VOD Review","Post gameplay recordings or clips with match/map and timestamps. Explain the decision or mistake you want reviewed. Coaches and teammates: provide actionable, respectful feedback; keep clips and scrim recordings within the team."),
@@ -1218,7 +1266,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         ("Team Comms","🎙️・Team Comms",2,"Team Comms","Official scrim and match voice communications. Join before the scheduled start, follow the captain's calls, keep comms clear during rounds and avoid interruptions. Use voice chat for relevant lobby links or match details."),
         ("Practice Room","🎯・Practice Room",2,"Practice Room","Training, drills, warm-ups and team walk-throughs. Use this room for coaching, reviewing strategies and casual team practice without interrupting official match comms."),
     )
-    new_division_keys={"team-roster","strategy-room","vod-review","Practice Room"}
+    new_division_keys={"team-roster","strategy-room","vod-review","Practice Room","weekly-availability"}
 
     def division_key(name):
         # Independent aliases also work during a rolling deployment.
@@ -1230,6 +1278,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             return "Team Comms"
         if tail in ("scrim-scheduling","team-operations","team-schedule"):
             return "scrim-scheduling"
+        if tail=="weekly-availability":
+            return "weekly-availability"
         if tail=="practice room":
             return "Practice Room"
         return channel_key(name)
@@ -1265,6 +1315,149 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 return await deny(interaction,"Only authorized members can use this team results panel.")
             await match_history.callback(interaction,team)
 
+
+    # All availability edits are per-member, per-date; no carry-over into another week.
+    def availability_context(interaction,team,member,week,manage=False):
+        if interaction.user.id!=member or division_panel_team(interaction,"weekly-availability")!=team:
+            return False
+        if week not in (availability_week(0)[0],availability_week(1)[0]):
+            return False
+        return can_manage(interaction.user,team) if manage else on_roster(interaction.user,team)
+
+    def availability_days(week):
+        return [week+timedelta(days=i) for i in range(7)]
+
+    def my_availability_embed(guild,team,member,week):
+        days=availability_days(week)
+        records={r["day"]:r["hours"] for r in availability_rows(guild,team,days) if r["member"]==member}
+        embed=discord.Embed(title=f"📆 {team} | My availability",description=f"Week of {week:%b %d, %Y} · Central Time\nChoose a day to set or replace your available hours.",color=colors[team])
+        for day in days:
+            key=day.isoformat()
+            value=availability_ranges(records[key]) if key in records else "Not submitted"
+            embed.add_field(name=f"{day:%a %b %d}",value=value,inline=False)
+        return embed
+
+    class AvailabilityDayView(discord.ui.View):
+        def __init__(self,team,member,week):
+            super().__init__(timeout=600)
+            self.team,self.member,self.week=team,member,week
+            options=[discord.SelectOption(label=f"{d:%A %b %d}",value=d.isoformat()) for d in availability_days(week) if d>=datetime.now(CENTRAL).date()]
+            select=discord.ui.Select(placeholder="Choose a day",options=options,min_values=1,max_values=1)
+            async def choose(interaction):
+                if not availability_context(interaction,team,member,week):
+                    return await deny(interaction,"Availability session expired or your team access changed. Reopen the panel.")
+                day=date.fromisoformat(select.values[0])
+                if day<datetime.now(CENTRAL).date() or day not in availability_days(week):
+                    return await deny(interaction,"Choose a current or future day.")
+                rows=availability_rows(interaction.guild_id,team,[day])
+                saved=next((r["hours"] for r in rows if r["member"]==member),None)
+                embed=discord.Embed(title=f"{day:%A, %b %d} | Available hours",description="Select all one-hour blocks you can play, or select Unavailable by itself. Your selection replaces your saved hours for this day. Times are Central; midnight ends the day.",color=colors[team])
+                return await interaction.response.edit_message(embed=embed,view=AvailabilityHoursView(team,member,week,day,saved))
+            select.callback=choose
+            self.add_item(select)
+
+    class AvailabilityHoursView(discord.ui.View):
+        def __init__(self,team,member,week,day,saved):
+            super().__init__(timeout=600)
+            options=[discord.SelectOption(label=f"{availability_label(h)} – {availability_label(h+1)}",value=str(h),default=saved is not None and bool(saved&(1<<h))) for h in range(24)]
+            options.append(discord.SelectOption(label="Unavailable all day",value="none",default=saved==0))
+            select=discord.ui.Select(placeholder="Select available hours or Unavailable",options=options,min_values=1,max_values=24)
+            async def save(interaction):
+                if not availability_context(interaction,team,member,week) or day<datetime.now(CENTRAL).date():
+                    return await deny(interaction,"Availability session expired or your team access changed. Reopen the panel.")
+                try:
+                    mask=availability_mask(select.values)
+                except ValueError as error:
+                    return await deny(interaction,str(error))
+                write("INSERT INTO weekly_availability VALUES(?,?,?,?,?,?) ON CONFLICT(guild,team,member,day) DO UPDATE SET hours=excluded.hours,updated=excluded.updated",
+                      (interaction.guild_id,team,member,day.isoformat(),mask,int(time.time())))
+                await interaction.response.edit_message(embed=my_availability_embed(interaction.guild_id,team,member,week),view=AvailabilityDayView(team,member,week))
+            select.callback=save
+            self.add_item(select)
+            back=discord.ui.Button(label="Back to days",style=discord.ButtonStyle.secondary,row=1)
+            async def go_back(interaction):
+                if not availability_context(interaction,team,member,week):
+                    return await deny(interaction,"Availability session expired. Reopen the panel.")
+                await interaction.response.edit_message(embed=my_availability_embed(interaction.guild_id,team,member,week),view=AvailabilityDayView(team,member,week))
+            back.callback=go_back
+            self.add_item(back)
+
+    def availability_report(guild,team,week,day=None):
+        role=unique_role(guild,f"{team} Team")
+        if role is None:
+            raise ValueError("Team role unavailable.")
+        roster={m.id for m in role.members if not m.bot}
+        days=availability_days(week)
+        rows=availability_rows(guild.id,team,days)
+        embed=discord.Embed(title=f"📊 {team} | Availability overview",description=f"Week of {week:%b %d, %Y} · Central Time\nCurrent roster: {len(roster)} (cached). Submitted unavailable counts as a response; missing responses are not assumed available.",color=colors[team])
+        if day is None:
+            for d in days:
+                submitted,counts=availability_counts(roster,rows,d)
+                best=max(counts)
+                peak=availability_ranges(sum(1<<h for h,n in enumerate(counts) if n==best)) if best else "No available hours reported"
+                embed.add_field(name=f"{d:%a %b %d} · {len(submitted)}/{len(roster)} responded",value=f"Peak: **{best}** available\n{peak}",inline=False)
+        else:
+            submitted,counts=availability_counts(roster,rows,day)
+            embed.title=f"📊 {team} | {day:%A %b %d}"
+            lines=[f"<@{mid}>: {availability_ranges(submitted[mid]) if mid in submitted else 'Awaiting response'}" for mid in sorted(roster)]
+            # Keep the detailed day report within Discord limits; larger rosters
+            # receive a complete text attachment from the view below.
+            for index in range(0,min(len(lines),20),5):
+                embed.add_field(name="Player availability" if index==0 else "Continued",value="\n".join(lines[index:index+5])[:1024],inline=False)
+            if len(lines)>20:
+                embed.add_field(name="More players",value="See the attached complete day report.",inline=False)
+            return embed,"\n".join(lines) if len(lines)>20 else None
+        return embed
+
+    class AvailabilityReportView(discord.ui.View):
+        def __init__(self,team,member,week):
+            super().__init__(timeout=600)
+            select=discord.ui.Select(placeholder="View individual player availability",options=[discord.SelectOption(label=f"{d:%A %b %d}",value=d.isoformat()) for d in availability_days(week)])
+            async def inspect(interaction):
+                if not availability_context(interaction,team,member,week,manage=True):
+                    return await deny(interaction,"Only team captains or administrators can view the roster report.")
+                day=date.fromisoformat(select.values[0])
+                if day not in availability_days(week):
+                    return await deny(interaction,"Invalid day.")
+                embed,extra=availability_report(interaction.guild,team,week,day)
+                if extra:
+                    from io import BytesIO
+                    await interaction.response.send_message(embed=embed,file=discord.File(BytesIO(extra.encode()),filename="availability.txt"),ephemeral=True,allowed_mentions=mentions)
+                else:
+                    await interaction.response.send_message(embed=embed,ephemeral=True,allowed_mentions=mentions)
+            select.callback=inspect
+            self.add_item(select)
+
+    class WeeklyAvailabilityPanel(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+
+        async def open_week(self,interaction,offset,report=False):
+            team=division_panel_team(interaction,"weekly-availability")
+            if not team or not (can_manage(interaction.user,team) if report else on_roster(interaction.user,team)):
+                return await deny(interaction,"Only roster members can submit availability; captains and administrators can view the roster overview.")
+            week=availability_week(offset)[0]
+            if report:
+                await interaction.response.send_message(embed=availability_report(interaction.guild,team,week),view=AvailabilityReportView(team,interaction.user.id,week),ephemeral=True,allowed_mentions=mentions)
+            else:
+                await interaction.response.send_message(embed=my_availability_embed(interaction.guild_id,team,interaction.user.id,week),view=AvailabilityDayView(team,interaction.user.id,week),ephemeral=True,allowed_mentions=mentions)
+
+        @discord.ui.button(label="Set This Week",emoji="📆",style=discord.ButtonStyle.success,custom_id="oec:availability:this")
+        async def this_week(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_week(interaction,0)
+
+        @discord.ui.button(label="Set Next Week",emoji="🗓️",style=discord.ButtonStyle.primary,custom_id="oec:availability:next")
+        async def next_week(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_week(interaction,1)
+
+        @discord.ui.button(label="This Week Overview",style=discord.ButtonStyle.secondary,custom_id="oec:availability:report:this",row=1)
+        async def report_this(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_week(interaction,0,True)
+
+        @discord.ui.button(label="Next Week Overview",style=discord.ButtonStyle.secondary,custom_id="oec:availability:report:next",row=1)
+        async def report_next(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await self.open_week(interaction,1,True)
+
     def division_guide(team,logical,heading,body,channels):
         # Keep the legacy scheduling and scoreboard guide titles for upsert.
         title=(f"🛰️ ORBITAL ESPORTS | {team} Scheduling" if logical=="scrim-scheduling" else
@@ -1282,7 +1475,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         return embed
 
     async def upsert_division_guide(guild,team,logical,channel,embed):
-        view=SchedulePanel() if logical=="scrim-scheduling" else DivisionRosterView() if logical=="team-roster" else DivisionResultsView() if logical=="match-results" else None
+        view=SchedulePanel() if logical=="scrim-scheduling" else DivisionRosterView() if logical=="team-roster" else DivisionResultsView() if logical=="match-results" else WeeklyAvailabilityPanel() if logical=="weekly-availability" else None
         rows=read("SELECT message FROM division_guides WHERE guild=? AND channel=?",(guild.id,channel.id))
         existing=None
         if rows:
@@ -1678,6 +1871,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             bot.add_view(DivisionRosterView())
             bot.add_view(DivisionResultsView())
             bot.add_view(PerformancePanel())
+            bot.add_view(WeeklyAvailabilityPanel())
             view_registered = True
         if not reminders.is_running():
             reminders.start()

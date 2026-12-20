@@ -51,6 +51,7 @@ CHANNEL_THEME = {
     "team-chat": "💬・team-chat",
     "scrim-scheduling": "📅・team-schedule",
     "team-roster": "📋・team-roster",
+    "weekly-availability": "📆・weekly-availability",
     "scrim-central": "🎯・scrim-central",
     "strategy-room": "🧠・strategy-room",
     "vod-review": "🎥・vod-review",
@@ -408,7 +409,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
 
 
 TEAM_CATEGORIES = {"R6": "OEC R6 TEAM", "CS2": "OEC CS2 TEAM"}
-TEAM_CHANNEL_SPECS = (("team-updates","text"),("team-roster","text"),("scrim-scheduling","text"),
+TEAM_CHANNEL_SPECS = (("team-updates","text"),("team-roster","text"),("scrim-scheduling","text"),("weekly-availability","text"),
     ("scrim-central","text"),("strategy-room","text"),("vod-review","text"),("match-results","text"),
     ("team-chat","text"),("Team Comms","voice"),("Practice Room","voice"))
 
