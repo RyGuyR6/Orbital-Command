@@ -389,7 +389,7 @@ def player_stat_snapshot(connect,guild,result_id):
     fingerprint=hashlib.sha256(json.dumps(payload,separators=(",",":")).encode()).hexdigest()
     with closing(prepare_db(connect)) as conn:
         verified=conn.execute("SELECT * FROM r6_scoreboard_verification WHERE guild=? AND result_id=?",(guild,result_id)).fetchone()
-    valid=verified is not None and verified["fingerprint"]==fingerprint and verified["expected"]==len(rows)
+    valid=verified is not None and verified["fingerprint"]==fingerprint and verified["expected"]==len(rows) and not any(r["pending"] for r in rows)
     return rows,fingerprint,verified if valid else None
 
 def verify_player_stats(connect,guild,result_id,expected,reviewer,fingerprint):
@@ -405,6 +405,7 @@ def verify_player_stats(connect,guild,result_id,expected,reviewer,fingerprint):
             raise ValueError(f"Expected {expected} player entries; found {len(rows)}. Add missing stats before verification.")
         if fingerprint!=actual:
             raise ValueError("Player stats changed since you opened verification. Review them again.")
+        conn.execute("UPDATE r6_player_performance SET pending=0 WHERE guild=? AND result_id=? AND pending=1",(guild,result_id))
         conn.execute("INSERT OR REPLACE INTO r6_scoreboard_verification VALUES(?,?,?,?,?,?)",(guild,result_id,reviewer,int(time.time()),expected,actual))
 
 def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories,open_r6_entry=None):
@@ -838,7 +839,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         if row["result_id"] and row["team"]=="R6":
             rows,_,verified=player_stat_snapshot(connect,guild_id,row["result_id"])
             label=f"✅ Verified by <@{verified['reviewer']}>" if verified else "⚪ Awaiting captain verification"
-            embed.add_field(name="Player stats",value=f"**{len(rows)} player entries recorded**\n{label}",inline=False)
+            pending=sum(r["pending"] for r in rows)
+            embed.add_field(name="Player stats",value=f"**{len(rows)} player entries recorded** · {pending} pending captain review\n{label}",inline=False)
         if "message_id" in row.keys() and row["message_id"]:
             prompt=prompt_lookup(connect,guild_id,row["channel_id"],row["message_id"])
             if prompt:
@@ -987,7 +989,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
 
     def prompt_embed(source,attachment):
         embed=discord.Embed(title="🛰️ R6 | Scoreboard action required",
-            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nEnter the final match score, then a captain can verify it and record the player statistics.",color=0xF0B232)
+            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nEnter the final match score, then players can submit their own stats for captain verification.",color=0xF0B232)
         embed.add_field(name="Match result",value="⚪ Not entered",inline=True)
         embed.add_field(name="Player statistics",value="⚪ Awaiting match approval",inline=True)
         embed.set_footer(text="No AI • One verified result per screenshot")
@@ -1099,12 +1101,12 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
 
     def player_check_embed(row,rows,verified):
         embed=discord.Embed(title=f"📊 R6 | Player entry check · Result #{row['result_id']}",
-            description=f"{len(rows)} player entries recorded • "+(f"✅ Verified by <@{verified['reviewer']}>" if verified else "⚪ Not verified"),color=0x2DA76C if verified else 0xF0B232)
+            description=f"{len(rows)} player entries recorded · {sum(r['pending'] for r in rows)} pending • "+(f"✅ Verified by <@{verified['reviewer']}>" if verified else "⚪ Not verified"),color=0x2DA76C if verified else 0xF0B232)
         lines=[]
         for r in rows:
             kost=f"{r['kost']:g}%" if r["kost"] is not None else "—"
             points=r["points"] if r["points"] is not None else "—"
-            lines.append(f"<@{r['member']}> · {r['kills']}/{r['deaths']}/{r['assists']} · {r['rounds']} rounds · KOST {kost} · Pts {points}")
+            lines.append(f"{'🟡 Pending' if r['pending'] else '✅ Verified'} · <@{r['member']}> · {r['kills']}/{r['deaths']}/{r['assists']} · {r['rounds']} rounds · KOST {kost} · Pts {points}")
         for i in range(0,min(len(lines),50),5):
             embed.add_field(name="Recorded scoreboard entries" if i==0 else "Continued",value="\n".join(lines[i:i+5]),inline=False)
         if not rows:
@@ -1141,9 +1143,18 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         @discord.ui.button(label="Enter Player Stats",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:player")
         async def enter_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             row=approved_r6_row(interaction)
-            if not row or not r6_allowed(interaction,True) or open_r6_entry is None:
-                return await deny(interaction,"Only R6 captains or administrators can enter stats for an approved result.")
-            await open_r6_entry(interaction,row["result_id"])
+            if not row or open_r6_entry is None:
+                return await deny(interaction,"Approved R6 result not available.")
+            if r6_allowed(interaction,True):
+                await open_r6_entry(interaction,row["result_id"])
+            else:
+                await open_r6_entry(interaction,row["result_id"],self_submit=True)
+        @discord.ui.button(label="Submit My Stats",emoji="🎮",style=discord.ButtonStyle.primary,custom_id="oec:r6score:self")
+        async def my_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
+            row=approved_r6_row(interaction)
+            if not row or open_r6_entry is None:
+                return await deny(interaction,"Approved R6 result not available.")
+            await open_r6_entry(interaction,row["result_id"],self_submit=True)
         @discord.ui.button(label="Check Player Stats",emoji="📊",style=discord.ButtonStyle.secondary,custom_id="oec:r6score:check")
         async def check_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             row=approved_r6_row(interaction)

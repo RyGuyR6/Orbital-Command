@@ -25,6 +25,7 @@ def prepare(connect):
             opening_kills INTEGER, opening_deaths INTEGER, trade_kills INTEGER, traded_deaths INTEGER,
             plants INTEGER, defuses INTEGER, clutch_wins INTEGER, clutch_attempts INTEGER,
             survived INTEGER, multikills INTEGER, editor INTEGER NOT NULL, updated INTEGER NOT NULL,
+            pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1)),
             PRIMARY KEY(guild,result_id,member));
         CREATE INDEX IF NOT EXISTS r6_performance_member ON r6_player_performance(guild,member,result_id);
         CREATE TABLE IF NOT EXISTS r6_performance_audit (
@@ -34,6 +35,9 @@ def prepare(connect):
         CREATE TABLE IF NOT EXISTS r6_performance_panels (
             guild INTEGER PRIMARY KEY, channel INTEGER NOT NULL, message INTEGER NOT NULL);
     """)
+    if "pending" not in {r["name"] for r in conn.execute("PRAGMA table_info(r6_player_performance)")}:
+        conn.execute("ALTER TABLE r6_player_performance ADD COLUMN pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1))")
+        conn.commit()
     return conn
 
 def query(connect,sql,params=()):
@@ -95,13 +99,21 @@ def validate(data):
     if not 1<=rounds<=999 or deaths>rounds or kills>rounds*5:
         raise ValueError("Check rounds, kills and deaths. Rounds must be 1–999; deaths cannot exceed rounds and kills cannot exceed five per round.")
 
-def save_stats(connect,guild,result_id,member,editor,changes):
+def save_stats(connect,guild,result_id,member,editor,changes,self_submit=False):
     with closing(prepare(connect)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE")
         result=conn.execute("SELECT id FROM results WHERE guild=? AND team='R6' AND id=?",(guild,result_id)).fetchone()
         if not result:
             raise ValueError("The selected official R6 result no longer exists.")
         row=conn.execute("SELECT * FROM r6_player_performance WHERE guild=? AND result_id=? AND member=?",(guild,result_id,member)).fetchone()
+        if self_submit:
+            if member!=editor:
+                raise ValueError("Players can submit only their own stats.")
+            approved=conn.execute("SELECT 1 FROM manual_scoreboards WHERE guild=? AND team='R6' AND result_id=? AND status='approved'",(guild,result_id)).fetchone()
+            if not approved:
+                raise ValueError("Only approved screenshot results accept player submissions.")
+            if row and not row["pending"]:
+                raise ValueError("These stats were verified already. Ask a captain for corrections.")
         before={k:row[k] for k in METRICS} if row else None
         data=dict(before) if before is not None else {k:None for k in METRICS}
         if not set(changes)<=set(BASIC):
@@ -109,16 +121,16 @@ def save_stats(connect,guild,result_id,member,editor,changes):
         data.update(changes)
         validate(data)
         now=int(time.time())
-        columns=("guild","result_id","member")+METRICS+("editor","updated")
-        values=(guild,result_id,member)+tuple(data[k] for k in METRICS)+(editor,now)
+        columns=("guild","result_id","member")+METRICS+("editor","updated","pending")
+        values=(guild,result_id,member)+tuple(data[k] for k in METRICS)+(editor,now,int(self_submit))
         conn.execute("INSERT OR REPLACE INTO r6_player_performance("+",".join(columns)+") VALUES("+",".join("?" for _ in values)+")",values)
         conn.execute("INSERT INTO r6_performance_audit(guild,result_id,member,editor,updated,before_data,after_data) VALUES(?,?,?,?,?,?,?)",
-            (guild,result_id,member,editor,now,json.dumps(before) if before is not None else None,json.dumps(data)))
+            (guild,result_id,member,editor,now,json.dumps({**before,"pending":row["pending"]}) if before is not None else None,json.dumps({**data,"pending":int(self_submit)})))
         return data
 
 def performance_rows(connect,guild,days=None,member=None):
     sql="""SELECT p.*,r.opponent,r.map_name,r.created AS recorded FROM r6_player_performance p
-           JOIN results r ON r.id=p.result_id AND r.guild=p.guild AND r.team='R6' WHERE p.guild=?"""
+           JOIN results r ON r.id=p.result_id AND r.guild=p.guild AND r.team='R6' WHERE p.guild=? AND p.pending=0"""
     args=[guild]
     if member is not None:
         sql+=" AND p.member=?"; args.append(member)
@@ -258,8 +270,9 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
         return "/".join(str(row[k]) if row[k] is not None else "-" for k in keys)
 
     class StatsModal(discord.ui.Modal):
-        def __init__(self,owner,result_id,member_id):
-            super().__init__(title="R6 | Scoreboard stats",timeout=300)
+        def __init__(self,owner,result_id,member_id,self_submit=False):
+            super().__init__(title="R6 | Submit my stats" if self_submit else "R6 | Scoreboard stats",timeout=300)
+            self.self_submit=self_submit
             self.owner,self.result_id,self.member_id=owner,result_id,member_id
             row=stats_row(connect,guild_id,result_id,member_id)
             self.version=row["updated"] if row else None
@@ -272,8 +285,8 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 item=discord.ui.TextInput(label=name,default=group_text(row,keys) if len(keys)>1 else value_text(row,keys[0]),placeholder=placeholder,required=required,max_length=30)
                 self.inputs.append((keys,item));self.add_item(item)
         async def on_submit(self,interaction):
-            if not allowed(interaction,manage=True,owner=self.owner) or not roster_member(interaction.guild,self.member_id):
-                return await deny(interaction,"Only R6 captains or administrators may enter current roster statistics.")
+            if not allowed(interaction,manage=not self.self_submit,owner=self.owner) or not roster_member(interaction.guild,self.member_id) or (self.self_submit and self.member_id!=interaction.user.id):
+                return await deny(interaction,"Only the player or authorized R6 captains can enter current roster statistics.")
             try:
                 current=stats_row(connect,guild_id,self.result_id,self.member_id)
                 if (current["updated"] if current else None)!=self.version:
@@ -287,11 +300,11 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                     else:
                         vals=[parse_int(item.value,keys[0]!="rounds")]
                     changes.update(zip(keys,vals))
-                save_stats(connect,guild_id,self.result_id,self.member_id,interaction.user.id,changes)
+                save_stats(connect,guild_id,self.result_id,self.member_id,interaction.user.id,changes,self_submit=self.self_submit)
             except (ValueError,sqlite3.Error) as error:
                 return await deny(interaction,str(error) if isinstance(error,ValueError) else "Database unavailable; no confirmed change.")
             bot.dispatch("r6_player_stats_saved",guild_id,self.result_id)
-            await interaction.response.send_message(f"Verified stats saved for <@{self.member_id}> on R6 result #{self.result_id}. Reopen Player Profile to view updates. Unknown metrics remain unreported.",ephemeral=True,allowed_mentions=mentions)
+            await interaction.response.send_message(f"Your stats for result #{self.result_id} are submitted and pending captain verification. They will count in Player Profile once verified." if self.self_submit else f"Verified stats saved for <@{self.member_id}> on R6 result #{self.result_id}. Reopen Player Profile to view updates. Unknown metrics remain unreported.",ephemeral=True,allowed_mentions=mentions)
 
     class EntryView(discord.ui.View):
         def __init__(self,owner,results,selected_result=None):
@@ -391,7 +404,7 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             ch=private_channel(interaction.guild,"R6","match-results")
             if not ch or not ch.permissions_for(interaction.guild.me).read_message_history:
                 return await interaction.followup.send("Private R6 match-results is missing or inaccessible. No panel posted.",ephemeral=True)
-            embed=discord.Embed(title=title,description="Track verified performance across official R6 results. Select a player for their profile or view the current roster overview. Captains: record verified scoreboard data. No round-by-round tracking required.",color=color)
+            embed=discord.Embed(title=title,description="Track verified performance across official R6 results. Select a player for their profile or view the current roster overview. Players can submit their own scoreboard data from approved screenshot replies. Captains review submissions or enter verified stats directly.",color=color)
             embed.add_field(name="Scoreboard",value="Rounds, K/D/A, K/D ratio, kills/deaths/assists per round, KOST (%) and scoreboard points if known.",inline=False)
             embed.add_field(name="How to track",value="Enter the scoreboard values and rounds played; leave KOST or points blank when unknown. No advanced round statistics are required.",inline=False)
             embed.set_footer(text="No AI or paid API • Manual verified player stats • Periods use result recording dates")
@@ -424,12 +437,19 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 log.exception("R6 performance setup failed")
                 await interaction.followup.send("Setup failed; rerun to retry. No existing matches deleted.",ephemeral=True)
 
-    async def open_result_entry(interaction,result_id):
-        if not allowed(interaction,True):
-            return await deny(interaction,"Only R6 captains or administrators can enter stats.")
+    async def open_result_entry(interaction,result_id,self_submit=False):
+        if not allowed(interaction,not self_submit):
+            return await deny(interaction,"Only authorized R6 roster members or captains can enter stats.")
         row=result_row(connect,guild_id,result_id)
         if row is None:
             return await deny(interaction,"Official R6 result not found.")
+        if self_submit:
+            if not roster_member(interaction.guild,interaction.user.id):
+                return await deny(interaction,"Only current R6 roster members can submit their own stats.")
+            current=stats_row(connect,guild_id,result_id,interaction.user.id)
+            if current and not current["pending"]:
+                return await deny(interaction,"Your scoreboard stats are already verified. Ask a captain to correct them.")
+            return await interaction.response.send_modal(StatsModal(interaction.user.id,result_id,interaction.user.id,True))
         await interaction.response.send_message(f"Result #{result_id}: choose a roster player and open Scoreboard Stats. Use the same result for each player.",view=EntryView(interaction.user.id,[row],result_id),ephemeral=True,allowed_mentions=mentions)
 
     return open_result_entry
