@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import ACCENT_COLOR, DEFAULT_ROLE, LAYOUT, ROLES, STAFF_ROLES
+from config import (ACCENT_COLOR, DEFAULT_ROLE, LAYOUT, ROLES, STAFF_ROLES, ZOMBOID_CATEGORY, ZOMBOID_THEME, ZOMBOID_CHANNELS, ZOMBOID_ACCESS_FLAGS)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("orbital-command")
@@ -24,6 +24,7 @@ def role_named(guild: discord.Guild, name: str):
 
 # Logical names stay stable for bot commands while presentation names can change.
 CATEGORY_THEME = {
+    ZOMBOID_CATEGORY: ZOMBOID_THEME,
     "START HERE": "🛰️・MISSION CONTROL",
     "OEC COMMUNITY": "🌌・THE ORBIT",
     "OEC R6 TEAM": "🔴・R6 DIVISION",
@@ -34,6 +35,12 @@ CATEGORY_THEME = {
     "OEC SUPPORT ARCHIVE": "📁・SUPPORT ARCHIVE",
 }
 CHANNEL_THEME = {
+    "pz-server-info": "📡・pz-server-info",
+    "pz-chat": "💬・pz-chat",
+    "pz-looking-for-group": "🧭・pz-looking-for-group",
+    "pz-screenshots": "📸・pz-screenshots",
+    "Survivor Comms": "🎙️・Survivor Comms",
+    "Safehouse": "🏕️・Safehouse",
     "welcome": "👋・welcome",
     "support": "📨・support",
     "rules": "📜・rules",
@@ -82,6 +89,8 @@ def theme_equal(first, second):
 
 
 def category_key(name):
+    if name.casefold() in (ZOMBOID_CATEGORY.casefold(),ZOMBOID_THEME.casefold()):
+        return ZOMBOID_CATEGORY
     return next((key for key, value in CATEGORY_THEME.items() if theme_equal(value, name)), name)
 
 
@@ -362,7 +371,7 @@ async def archive_legacy(interaction: discord.Interaction, apply: bool = False):
     if len(keep) != len(layout_names) or {category_key(c.name) for c in categories if c.id in keep} != layout_names:
         return await interaction.followup.send("Expected exactly one of each new OEC category. Check the layout first.", ephemeral=True)
     # The private team categories are optional until setup_team_channels has run.
-    keep.update(c.id for c in categories if category_key(c.name) in TEAM_CATEGORIES.values() or c.name == "OEC COMPETITIVE")
+    keep.update(c.id for c in categories if category_key(c.name) in TEAM_CATEGORIES.values() or category_key(c.name)==ZOMBOID_CATEGORY or c.name == "OEC COMPETITIVE")
     archives = [c for c in categories if c.name.startswith("OEC LEGACY ARCHIVE ")]
     archived = {c.id for c in archives}
     candidates = [
@@ -996,6 +1005,19 @@ async def post_relaunch(interaction: discord.Interaction):
 
 GAME_ROLE_NAMES = ("CS2", "R6", "HELLDIVERS", "Valorant", "Zomboid")
 
+def safe_game_channel_grant(guild,role,ch):
+    allow,_=ch.overwrites_for(role).pair()
+    if not allow.value:
+        return True
+    if role.name.casefold()!="zomboid":
+        return False
+    cats=categories_named(guild.categories,ZOMBOID_CATEGORY)
+    if len(cats)!=1 or (ch.id!=cats[0].id and getattr(ch,"category_id",None)!=cats[0].id):
+        return False
+    allowed=discord.Permissions(**{flag:True for flag in ZOMBOID_ACCESS_FLAGS}).value
+    return not bool(allow.value & ~allowed)
+
+
 def safe_game_role(guild, name):
     matches = [r for r in guild.roles if r.name.casefold() == name.casefold()]
     if len(matches) != 1:
@@ -1003,8 +1025,8 @@ def safe_game_role(guild, name):
     role = matches[0]
     if not role.is_assignable() or role.permissions.value != 0:
         return None
-    # Never self-assign roles with explicit channel access grants.
-    if any(any(value is True for _, value in ch.overwrites_for(role)) for ch in guild.channels):
+    # Only the dedicated Zomboid community may have narrowly scoped game-role access.
+    if any(not safe_game_channel_grant(guild, role, ch) for ch in guild.channels):
         return None
     return role
 
@@ -1105,9 +1127,9 @@ async def audit_game_roles(interaction: discord.Interaction):
             perms = [p for p, enabled in role.permissions if enabled]
             if perms:
                 reasons.append("Server permissions: " + ", ".join(perms))
-            grants = [f"{ch.name}: " + ", ".join(p for p, v in ch.overwrites_for(role) if v is True) for ch in guild.channels if any(v is True for _, v in ch.overwrites_for(role))]
+            grants = [f"{ch.name}: " + ", ".join(p for p, v in ch.overwrites_for(role) if v is True) for ch in guild.channels if not safe_game_channel_grant(guild,role,ch)]
             if grants:
-                reasons.append("Channel grants: " + "; ".join(grants))
+                reasons.append("Unexpected channel grants: " + "; ".join(grants))
         embed.add_field(name=name, value=("\n".join(reasons) or "Eligible")[:1024], inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -1126,7 +1148,7 @@ async def normalize_game_roles(interaction: discord.Interaction, apply: bool = F
             results.append(f"{name}: skipped (missing, duplicate or unassignable)")
             continue
         role = matches[0]
-        if any(any(v is True for _, v in ch.overwrites_for(role)) for ch in guild.channels):
+        if any(not safe_game_channel_grant(guild,role,ch) for ch in guild.channels):
             results.append(f"{name}: skipped (channel access grants require review)")
             continue
         count = sum(1 for _, enabled in role.permissions if enabled)
@@ -1464,6 +1486,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
     specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
         specs_by_category[category_name] = TEAM_CHANNEL_SPECS
+    specs_by_category[ZOMBOID_CATEGORY] = ZOMBOID_CHANNELS
     changes = []
     missing = []
     problems = []
@@ -1716,6 +1739,116 @@ from creator_alerts import register_creator_alerts
 register_creator_alerts(bot, channel_named, LOBBY_GUILD)
 
 
+# Private Zomboid community setup. No other game roles or channels are modified.
+zomboid_setup_lock=asyncio.Lock()
+zomboid_startup_attempted=False
+
+async def provision_zomboid(guild):
+    async with zomboid_setup_lock:
+        if not guild.me or not guild.me.guild_permissions.manage_channels or not guild.me.guild_permissions.manage_roles:
+            raise ValueError("Orbital Command needs Manage Channels and Manage Roles.")
+        roles=[role for role in guild.roles if role.name.casefold()=="zomboid"]
+        if len(roles)!=1 or not roles[0].is_assignable() or roles[0].permissions.value:
+            raise ValueError("Expected one assignable Zomboid role with no server-wide permissions.")
+        role=roles[0]
+        # Fetch the authoritative inventory to avoid duplicates during setup.
+        inventory=raw_team_channel_inventory(await guild._state.http.get_all_guild_channels(guild.id))
+        cats=[row for row in inventory if row[2]==4 and category_key(row[3])==ZOMBOID_CATEGORY]
+        if len(cats)>1:
+            raise ValueError("Multiple Project Zomboid categories found; not changing either.")
+        staff=[r for r in guild.roles if r.name in STAFF_ROLES]
+        overwrites={guild.default_role:discord.PermissionOverwrite(view_channel=False,connect=False),
+                    role:discord.PermissionOverwrite(**{flag:True for flag in ZOMBOID_ACCESS_FLAGS}),
+                    guild.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,embed_links=True,attach_files=True,connect=True,speak=True)}
+        for staff_role in staff:
+            overwrites[staff_role]=discord.PermissionOverwrite(view_channel=True,send_messages=True,read_message_history=True,embed_links=True,attach_files=True,connect=True,speak=True)
+        category=await guild.fetch_channel(cats[0][0]) if cats else None
+        planned=[]
+        if category:
+            child_rows=[row for row in inventory if row[1]==category.id]
+            if any(row[2] not in (0,2,5,13,15,16) for row in child_rows):
+                raise ValueError("Existing Zomboid category contains an unsupported channel type; review manually.")
+            children=[await guild.fetch_channel(row[0]) for row in child_rows]
+            # Never overwrite custom access for an existing channel or grant outsiders access.
+            approved_ids={x.id for x in overwrites}
+            for ch in [category,*children]:
+                if any(target.id not in approved_ids for target in ch.overwrites):
+                    raise ValueError(f"Existing {ch.name} has custom permissions; manual review required.")
+            for logical,kind in ZOMBOID_CHANNELS:
+                matches=[ch for ch in children if channel_key(ch.name)==logical]
+                expected=discord.TextChannel if kind=="text" else discord.VoiceChannel
+                if len(matches)>1 or (matches and not isinstance(matches[0],expected)):
+                    raise ValueError(f"Duplicate or mismatched channel: {logical}.")
+                planned.append((logical,kind,matches[0] if matches else None))
+            await category.edit(overwrites=overwrites,reason="OEC Project Zomboid role access")
+            # Preserve existing channels and messages, while explicitly granting the requested access.
+            for ch in children:
+                if isinstance(ch,(discord.TextChannel,discord.VoiceChannel,discord.ForumChannel,discord.StageChannel)):
+                    await ch.edit(overwrites=overwrites,reason="OEC Project Zomboid private community")
+        else:
+            category=await guild.create_category(ZOMBOID_THEME,overwrites=overwrites,reason="OEC Project Zomboid community")
+            planned=[(logical,kind,None) for logical,kind in ZOMBOID_CHANNELS]
+        created=[]
+        for logical,kind,existing in planned:
+            if existing:
+                continue
+            name=themed_channel_name(category,logical)
+            if kind=="text":
+                ch=await guild.create_text_channel(name,category=category,overwrites=overwrites,reason="OEC Project Zomboid community")
+            else:
+                ch=await guild.create_voice_channel(name,category=category,overwrites=overwrites,reason="OEC Project Zomboid community")
+            created.append(ch)
+        # Confirm actual permissions against Discord's fresh inventory before reporting success.
+        updated=raw_team_channel_inventory(await guild._state.http.get_all_guild_channels(guild.id))
+        resources=[await guild.fetch_channel(row[0]) for row in updated if row[0]==category.id or row[1]==category.id]
+        for ch in resources:
+            if ch.permissions_for(guild.default_role).view_channel or not ch.permissions_for(role).view_channel:
+                raise ValueError(f"Privacy validation failed for {ch.name}.")
+            if isinstance(ch,discord.TextChannel) and not (ch.permissions_for(role).send_messages and ch.permissions_for(role).read_message_history):
+                raise ValueError(f"Text access validation failed for {ch.name}.")
+            if isinstance(ch,discord.VoiceChannel) and not (ch.permissions_for(role).connect and ch.permissions_for(role).speak):
+                raise ValueError(f"Voice access validation failed for {ch.name}.")
+            for other in guild.roles:
+                if other.id in {x.id for x in overwrites} or other.permissions.administrator or other.is_bot_managed():
+                    continue
+                if ch.permissions_for(other).view_channel:
+                    raise ValueError(f"Unexpected role visibility on {ch.name}: {other.name}.")
+        return category,created,len(resources)-1
+
+@bot.tree.command(name="setup_project_zomboid",description="Create or repair the private Project Zomboid community category")
+@app_commands.default_permissions(administrator=True)
+async def setup_project_zomboid(interaction:discord.Interaction):
+    if not interaction.guild or interaction.guild.id!=LOBBY_GUILD or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can run this.",ephemeral=True)
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    try:
+        cat,created,count=await provision_zomboid(interaction.guild)
+        await interaction.followup.send(f"Project Zomboid ready: {count} channels, {len(created)} newly created. Zomboid role text/voice access verified.",ephemeral=True)
+    except (discord.HTTPException,discord.InvalidData,ValueError,AttributeError,TypeError,KeyError) as error:
+        log.warning("Project Zomboid setup stopped: %s",error)
+        await interaction.followup.send(f"Setup stopped: {error}. Existing messages were not deleted.",ephemeral=True)
+
+@bot.listen("on_ready")
+async def provision_zomboid_on_ready():
+    global zomboid_startup_attempted
+    if zomboid_startup_attempted:
+        return
+    zomboid_startup_attempted=True
+    guild=bot.get_guild(LOBBY_GUILD)
+    if not guild:
+        return
+    marker=Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")/"oec-zomboid-provisioned"
+    if marker.exists():
+        return
+    try:
+        cat,created,count=await provision_zomboid(guild)
+        marker.parent.mkdir(parents=True,exist_ok=True)
+        marker.write_text(str(cat.id),encoding="utf-8")
+        log.info("Project Zomboid ready: category %s, %s channels, %s created; role access verified",cat.id,count,len(created))
+    except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError):
+        log.exception("Project Zomboid setup stopped; use /setup_project_zomboid after reviewing the inventory")
+
+
 from server_backups import register_backups
 
 backup_layout = dict(LAYOUT)
@@ -1728,6 +1861,7 @@ backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "te
 backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
 for label, category_name in TEAM_CATEGORIES.items():
     backup_layout[category_name] = TEAM_CHANNEL_SPECS
+backup_layout[ZOMBOID_CATEGORY] = ZOMBOID_CHANNELS
 register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
 
 

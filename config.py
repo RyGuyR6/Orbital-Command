@@ -25,3 +25,19 @@ LAYOUT = (
     ("OEC STAFF", (("staff-chat", "text"), ("mod-logs", "text"), ("join-leave-logs", "text"), ("Staff Room", "voice"))),
 )
 
+
+# Explicitly approved self-service access scope for the Project Zomboid community.
+ZOMBOID_CATEGORY = "PROJECT ZOMBOID"
+ZOMBOID_THEME = "🧟・PROJECT ZOMBOID"
+ZOMBOID_CHANNELS = (
+    ("pz-server-info", "text"),
+    ("pz-chat", "text"),
+    ("pz-looking-for-group", "text"),
+    ("pz-screenshots", "text"),
+    ("Survivor Comms", "voice"),
+    ("Safehouse", "voice"),
+)
+ZOMBOID_ACCESS_FLAGS = (
+    "view_channel", "send_messages", "read_message_history", "add_reactions",
+    "embed_links", "attach_files", "connect", "speak", "stream", "use_voice_activation",
+)

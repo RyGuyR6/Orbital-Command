@@ -6,6 +6,7 @@ from io import BytesIO
 import discord
 from discord import app_commands
 import tickets
+from config import ZOMBOID_CATEGORY,ZOMBOID_ACCESS_FLAGS
 
 log=logging.getLogger("orbital-command.permission-audit")
 # Stable Discord permission flag names; resolve bits against the installed library.
@@ -132,6 +133,10 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
 
     def role_assignable(role):
         return not role.managed and role.id!=guild_id and role<bot_top and bool(bot_base&BITS["manage_roles"])
+    pz_categories=[c["id"] for c in channels.values() if c["type"]==4 and category_key(c["name"])==ZOMBOID_CATEGORY]
+    pz_scope=pz_categories[0] if len(pz_categories)==1 else None
+    pz_mask=discord.Permissions(**{flag:True for flag in ZOMBOID_ACCESS_FLAGS}).value
+    pz_role_id=None
     for name in game_names:
         matches=[r for r in roles if r.name.casefold()==name.casefold()]
         if len(matches)!=1:
@@ -143,13 +148,15 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
             reasons.append("not assignable by bot")
         if role.permissions.value:
             reasons.append("nonzero server permissions")
-        grants=[ch["name"] for ch in channels.values() if ch["overwrites"] is not None and any(kind==0 and target==role.id and allow for target,kind,allow,deny in ch["overwrites"])]
+        if name.casefold()=="zomboid":
+            pz_role_id=role.id
+        grants=[ch["name"] for ch in channels.values() if ch["overwrites"] is not None and any(kind==0 and target==role.id and allow and not (name.casefold()=="zomboid" and pz_scope is not None and (ch["id"]==pz_scope or ch["parent"]==pz_scope) and not (allow&~pz_mask)) for target,kind,allow,deny in ch["overwrites"])]
         if grants:
             reasons.append("channel allows: "+", ".join(grants[:10]))
         if reasons:
             problem(f"Game role {name}: "+"; ".join(reasons))
         else:
-            ok(f"Game role {name}: no privileges or explicit channel grants, assignable.")
+            ok(f"Game role {name}: no server privileges; dedicated category access only, assignable." if name.casefold()=="zomboid" else f"Game role {name}: no privileges or explicit channel grants, assignable.")
     for name in ("Community Member","R6 Team","CS2 Team"):
         if name in unique and not role_assignable(roles_by_id[unique[name]]):
             problem(f"{name} cannot be assigned by Orbital Command.")
@@ -158,6 +165,7 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
 
     categories={}
     expected_cats=("START HERE","OEC COMMUNITY","OEC CONTENT","OEC STAFF","OEC R6 TEAM","OEC CS2 TEAM","OEC SUPPORT TICKETS","OEC SUPPORT ARCHIVE")
+    expected_cats=(*expected_cats,ZOMBOID_CATEGORY)
     for name in expected_cats:
         found=[c for c in channels.values() if c["type"]==4 and category_key(c["name"])==name]
         if len(found)!=1:
@@ -194,7 +202,7 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
     missing_bot=0
     for ch in channels.values():
         cat=by_category.get(ch["id"] if ch["type"]==4 else ch["parent"])
-        if cat not in ("OEC STAFF","OEC R6 TEAM","OEC CS2 TEAM","OEC SUPPORT TICKETS","OEC SUPPORT ARCHIVE"):
+        if cat not in ("OEC STAFF","OEC R6 TEAM","OEC CS2 TEAM","OEC SUPPORT TICKETS","OEC SUPPORT ARCHIVE",ZOMBOID_CATEGORY):
             continue
         label=f"{cat} / {ch['name']} ({ch['id']})"
         ow=ch["overwrites"]
@@ -203,7 +211,9 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
             continue
         ticket=tickets_by_channel.get(ch["id"])
         opener=None
-        if cat=="OEC STAFF":
+        if cat==ZOMBOID_CATEGORY:
+            allowed_roles=staff_ids|({pz_role_id}-{None})
+        elif cat=="OEC STAFF":
             allowed_roles=staff_ids
         elif cat in ("OEC R6 TEAM","OEC CS2 TEAM"):
             team="R6" if cat=="OEC R6 TEAM" else "CS2"
@@ -251,6 +261,12 @@ def audit_snapshot(guild_id,owner_id,bot_id,roles,members,channels,staff_names,g
             missing_team=missing_flags(team_permission,required_team)
             if missing_team:
                 problem(f"{label}: ordinary team role missing {', '.join(missing_team)}.")
+        if cat==ZOMBOID_CATEGORY and ch["type"] in (0,2) and pz_role_id is not None:
+            required_pz=("view_channel","connect","speak") if ch["type"]==2 else ("view_channel","send_messages","read_message_history")
+            pz_permission=effective_permissions(guild_id,role_bits,{pz_role_id},ow)
+            missing_pz=missing_flags(pz_permission,required_pz)
+            if missing_pz:
+                problem(f"{label}: Zomboid role missing {', '.join(missing_pz)}.")
         if closed_writers:
             problem(f"{label}: closed ticket opener can still send messages.")
         bot_access=effective_permissions(guild_id,role_bits,bot_roles,ow,bot_id,owner_id)
