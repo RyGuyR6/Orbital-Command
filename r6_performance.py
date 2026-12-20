@@ -1,4 +1,4 @@
-"""Free, manually verified R6 player performance by official result and Discord roster identity."""
+"""Free R6 player-submitted KDA by recorded result and Discord roster identity."""
 import asyncio
 import json
 import logging
@@ -86,18 +86,9 @@ def parse_kost(raw):
     return value
 
 def validate(data):
-    for key in BASIC:
-        val=data.get(key)
-        if key in ("rounds","kills","deaths","assists") and (type(val) is not int or val<0):
-            raise ValueError("Rounds and K/D/A are required.")
-        if key=="kost":
-            if val is not None and (not math.isfinite(val) or not 0<=val<=100):
-                raise ValueError("KOST must be 0–100%.")
-        elif val is not None and (type(val) is not int or not 0<=val<=1000000):
-            raise ValueError(f"Invalid {key.replace('_',' ')}.")
-    rounds,kills,deaths=data["rounds"],data["kills"],data["deaths"]
-    if not 1<=rounds<=999 or deaths>rounds or kills>rounds*5:
-        raise ValueError("Check rounds, kills and deaths. Rounds must be 1–999; deaths cannot exceed rounds and kills cannot exceed five per round.")
+    for key in ("kills","deaths","assists"):
+        if type(data.get(key)) is not int or not 0<=data[key]<=999:
+            raise ValueError("Enter kills, deaths and assists as whole numbers from 0 to 999.")
 
 def save_stats(connect,guild,result_id,member,editor,changes,self_submit=False):
     with closing(prepare(connect)) as conn,conn:
@@ -106,26 +97,28 @@ def save_stats(connect,guild,result_id,member,editor,changes,self_submit=False):
         if not result:
             raise ValueError("The selected official R6 result no longer exists.")
         row=conn.execute("SELECT * FROM r6_player_performance WHERE guild=? AND result_id=? AND member=?",(guild,result_id,member)).fetchone()
+        if not self_submit:
+            raise ValueError("Players must submit their own KDA.")
         if self_submit:
             if member!=editor:
                 raise ValueError("Players can submit only their own stats.")
             approved=conn.execute("SELECT 1 FROM manual_scoreboards WHERE guild=? AND team='R6' AND result_id=? AND status='approved'",(guild,result_id)).fetchone()
             if not approved:
                 raise ValueError("Only approved screenshot results accept player submissions.")
-            if row and not row["pending"]:
-                raise ValueError("These stats were verified already. Ask a captain for corrections.")
         before={k:row[k] for k in METRICS} if row else None
         data=dict(before) if before is not None else {k:None for k in METRICS}
-        if not set(changes)<=set(BASIC):
+        if set(changes)!={"kills","deaths","assists"}:
             raise ValueError("Unknown metrics.")
+        if not row:
+            data["rounds"]=0  # Unknown; historical rounds retained.
         data.update(changes)
         validate(data)
         now=int(time.time())
         columns=("guild","result_id","member")+METRICS+("editor","updated","pending")
-        values=(guild,result_id,member)+tuple(data[k] for k in METRICS)+(editor,now,int(self_submit))
+        values=(guild,result_id,member)+tuple(data[k] for k in METRICS)+(editor,now,0)
         conn.execute("INSERT OR REPLACE INTO r6_player_performance("+",".join(columns)+") VALUES("+",".join("?" for _ in values)+")",values)
         conn.execute("INSERT INTO r6_performance_audit(guild,result_id,member,editor,updated,before_data,after_data) VALUES(?,?,?,?,?,?,?)",
-            (guild,result_id,member,editor,now,json.dumps({**before,"pending":row["pending"]}) if before is not None else None,json.dumps({**data,"pending":int(self_submit)})))
+            (guild,result_id,member,editor,now,json.dumps({**before,"pending":row["pending"]}) if before is not None else None,json.dumps({**data,"pending":0})))
         return data
 
 def performance_rows(connect,guild,days=None,member=None):
@@ -139,20 +132,8 @@ def performance_rows(connect,guild,days=None,member=None):
     return query(connect,sql+" ORDER BY r.created DESC,r.id DESC",args)
 
 def aggregate(rows):
-    n=len(rows)
-    rounds=sum(r["rounds"] for r in rows)
     totals={k:sum(r[k] for r in rows) for k in ("kills","deaths","assists")}
-    def known(key):
-        selected=[r for r in rows if r[key] is not None]
-        return (sum(r[key] for r in selected),len(selected))
-    def ratio(num,den):
-        return num/den if den else None
-    kost=[r for r in rows if r["kost"] is not None]
-    kost_rounds=sum(r["rounds"] for r in kost)
-    return {"n":n,"rounds":rounds,**totals,"kd":ratio(totals["kills"],totals["deaths"]),
-        "kpr":ratio(totals["kills"],rounds),"dpr":ratio(totals["deaths"],rounds),"apr":ratio(totals["assists"],rounds),
-        "kost":(ratio(sum(r["kost"]*r["rounds"] for r in kost),kost_rounds),len(kost)),
-        "points":known("points")}
+    return {"n":len(rows),**totals,"kd":totals["kills"]/totals["deaths"] if totals["deaths"] else None}
 
 def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on_roster,private_channel,unique_role):
     mentions=discord.AllowedMentions.none()
@@ -189,16 +170,14 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
         stat=aggregate(rows)
         n=stat["n"]
         period="All time" if days is None else f"Last {days} days"
-        embed=discord.Embed(title=f"📈 {member.display_name} | R6 Player Performance",description=f"{period} • {n} verified result entries • {stat['rounds']} rounds\nPeriods use the date the official result was recorded.",color=color)
+        embed=discord.Embed(title=f"📈 {member.display_name} | R6 Player Performance",description=f"{period} • {n} recorded game entries",color=color)
         if not n:
-            embed.add_field(name="No verified player stats yet",value="A captain can enter the player's stats from an official R6 result.",inline=False)
+            embed.add_field(name="No player stats yet",value="Submit your own KDA on a recorded R6 scoreboard.",inline=False)
             return embed
-        embed.add_field(name="Fragging",value=f"K/D/A: **{stat['kills']}/{stat['deaths']}/{stat['assists']}**\nK/D: **{fmt_rate(stat['kd'])}** · Diff: **{stat['kills']-stat['deaths']:+}**\nKPR {fmt_rate(stat['kpr'])} · DPR {fmt_rate(stat['dpr'])} · APR {fmt_rate(stat['apr'])}",inline=False)
-        kost,kn=stat["kost"]
-        embed.add_field(name="Scoreboard",value=f"KOST: **{fmt_rate(kost,1)+'%' if kost is not None else 'Not tracked'}**"+(coverage(kn,n) if kn else "")+f"\nScoreboard points: {count_fmt(stat['points'],n)}",inline=False)
+        embed.add_field(name="Performance",value=f"K/D/A: **{stat['kills']}/{stat['deaths']}/{stat['assists']}**\nK/D: **{fmt_rate(stat['kd'])}** · Diff: **{stat['kills']-stat['deaths']:+}**",inline=False)
         recent=[f"#{r['result_id']} · {discord.utils.escape_markdown(r['map_name'][:40])} vs {discord.utils.escape_markdown(r['opponent'][:40])} — {r['kills']}/{r['deaths']}/{r['assists']}" for r in rows[:5]]
-        embed.add_field(name="Recent verified entries",value="\n".join(recent)[:1024],inline=False)
-        embed.set_footer(text="Manual captain verification • KOST weighted by recorded rounds (rounded input) • Unknown ≠ zero")
+        embed.add_field(name="Recent entries",value="\n".join(recent)[:1024],inline=False)
+        embed.set_footer(text="Player-submitted KDA • No paid API")
         return embed
 
     def overview(guild,days):
@@ -209,15 +188,14 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
         for r in rows:
             if r["member"] in grouped:
                 grouped[r["member"]].append(r)
-        embed=discord.Embed(title="📊 R6 | Roster performance",description=f"{'All time' if days is None else f'Last {days} days'} • Current roster • Verified manual data\nCompare contribution across roles; no proprietary or invented rating.",color=color)
+        embed=discord.Embed(title="📊 R6 | Roster performance",description=f"{'All time' if days is None else f'Last {days} days'} • Current roster • Player-submitted KDA\nCompare contribution across roles; no proprietary or invented rating.",color=color)
         lines=[]
         for mid in sorted(roster,key=lambda mid:roster[mid].display_name.casefold()):
             st=aggregate(grouped[mid])
             if not st["n"]:
                 lines.append(f"<@{mid}> — No stats")
                 continue
-            k,kn=st["kost"]
-            lines.append(f"<@{mid}> · {st['n']} results · K/D {fmt_rate(st['kd'])} · KPR {fmt_rate(st['kpr'])} · KOST {fmt_rate(k,1)+'%' if k is not None else '—'}"+(f" ({kn}/{st['n']})" if kn and kn<st["n"] else ""))
+            lines.append(f"<@{mid}> · {st['n']} games · {st['kills']}/{st['deaths']}/{st['assists']} · K/D {fmt_rate(st['kd'])}")
         for i in range(0,min(len(lines),50),5):
             embed.add_field(name="Players" if i==0 else "Continued",value="\n".join(lines[i:i+5])[:1024],inline=False)
         if len(lines)>50:
@@ -269,95 +247,59 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             return ""
         return "/".join(str(row[k]) if row[k] is not None else "-" for k in keys)
 
+    def eligible_result(result_id):
+        return bool(query(connect,"SELECT 1 FROM manual_scoreboards WHERE guild=? AND team='R6' AND result_id=? AND status='approved'",(guild_id,result_id)))
+
     class StatsModal(discord.ui.Modal):
-        def __init__(self,owner,result_id,member_id,self_submit=False):
-            super().__init__(title="R6 | Submit my stats" if self_submit else "R6 | Scoreboard stats",timeout=300)
-            self.self_submit=self_submit
-            self.owner,self.result_id,self.member_id=owner,result_id,member_id
-            row=stats_row(connect,guild_id,result_id,member_id)
-            self.version=row["updated"] if row else None
-            self.inputs=[]
-            definitions=[("Rounds played",("rounds",),True,"e.g. 12"),
-                         ("Kills / deaths / assists",("kills","deaths","assists"),True,"e.g. 10/5/3"),
-                         ("KOST percentage (optional)",("kost",),False,"e.g. 75"),
-                         ("Scoreboard points (optional)",("points",),False,"Unknown: blank")]
-            for name,keys,required,placeholder in definitions:
-                item=discord.ui.TextInput(label=name,default=group_text(row,keys) if len(keys)>1 else value_text(row,keys[0]),placeholder=placeholder,required=required,max_length=30)
-                self.inputs.append((keys,item));self.add_item(item)
+        def __init__(self,owner,result_id):
+            super().__init__(title="R6 | Submit my KDA",timeout=300)
+            self.owner,self.result_id=owner,result_id
+            row=stats_row(connect,guild_id,result_id,owner)
+            self.inputs={}
+            for key in ("kills","deaths","assists"):
+                item=discord.ui.TextInput(label=key.title(),default=value_text(row,key),required=True,max_length=3)
+                self.inputs[key]=item
+                self.add_item(item)
         async def on_submit(self,interaction):
-            if not allowed(interaction,manage=not self.self_submit,owner=self.owner) or not roster_member(interaction.guild,self.member_id) or (self.self_submit and self.member_id!=interaction.user.id):
-                return await deny(interaction,"Only the player or authorized R6 captains can enter current roster statistics.")
+            if not allowed(interaction,owner=self.owner) or not roster_member(interaction.guild,self.owner):
+                return await deny(interaction,"Only current R6 roster members can submit their own KDA.")
             try:
-                current=stats_row(connect,guild_id,self.result_id,self.member_id)
-                if (current["updated"] if current else None)!=self.version:
-                    raise ValueError("Someone changed this entry. Reopen the form to avoid overwriting their changes.")
-                changes={}
-                for keys,item in self.inputs:
-                    if keys==("kost",):
-                        vals=[parse_kost(item.value)]
-                    elif len(keys)>1:
-                        vals=parse_group(item.value,len(keys),False)
-                    else:
-                        vals=[parse_int(item.value,keys[0]!="rounds")]
-                    changes.update(zip(keys,vals))
-                save_stats(connect,guild_id,self.result_id,self.member_id,interaction.user.id,changes,self_submit=self.self_submit)
+                changes={key:parse_int(item.value) for key,item in self.inputs.items()}
+                save_stats(connect,guild_id,self.result_id,self.owner,interaction.user.id,changes,self_submit=True)
             except (ValueError,sqlite3.Error) as error:
                 return await deny(interaction,str(error) if isinstance(error,ValueError) else "Database unavailable; no confirmed change.")
             bot.dispatch("r6_player_stats_saved",guild_id,self.result_id)
-            await interaction.response.send_message(f"Your stats for result #{self.result_id} are submitted and pending captain verification. They will count in Player Profile once verified." if self.self_submit else f"Verified stats saved for <@{self.member_id}> on R6 result #{self.result_id}. Reopen Player Profile to view updates. Unknown metrics remain unreported.",ephemeral=True,allowed_mentions=mentions)
+            await interaction.response.send_message(f"✅ Your KDA for result #{self.result_id} is saved and counted immediately.",ephemeral=True,allowed_mentions=mentions)
 
     class EntryView(discord.ui.View):
-        def __init__(self,owner,results,selected_result=None):
+        def __init__(self,owner,results):
             super().__init__(timeout=600)
-            self.owner,self.result_id,self.member_id=owner,selected_result,None
-            select=discord.ui.Select(placeholder="Select official result (latest 25)",options=[
-                discord.SelectOption(label=f"#{r['id']} · {r['map_name']}"[:100],description=f"{r['opponent']} · {r['our_score']}–{r['their_score']}"[:100],value=str(r["id"]),default=r["id"]==selected_result) for r in results],row=0)
-            async def result_select(interaction):
-                if not allowed(interaction,True,owner):
+            select=discord.ui.Select(placeholder="Select your game (latest 25)",options=[
+                discord.SelectOption(label=f"#{r['id']} · {r['map_name']}"[:100],description=f"{r['opponent']} · {r['our_score']}–{r['their_score']}"[:100],value=str(r["id"])) for r in results])
+            async def choose(interaction):
+                if not allowed(interaction,owner=owner):
                     return await deny(interaction)
-                self.result_id=int(select.values[0])
-                await interaction.response.defer()
-            select.callback=result_select
+                await open_result_entry(interaction,int(select.values[0]),True)
+            select.callback=choose
             self.add_item(select)
-            users=discord.ui.UserSelect(placeholder="Select R6 roster player",min_values=1,max_values=1,row=1)
-            async def user_select(interaction):
-                if not allowed(interaction,True,owner):
-                    return await deny(interaction)
-                member=roster_member(interaction.guild,users.values[0].id)
-                if member is None:
-                    self.member_id=None
-                    return await deny(interaction,"Choose a current R6 roster member.")
-                self.member_id=member.id
-                await interaction.response.defer()
-            users.callback=user_select
-            self.add_item(users)
-        async def form(self,interaction):
-            if not allowed(interaction,True,self.owner):
-                return await deny(interaction)
-            if not self.result_id or not self.member_id or not roster_member(interaction.guild,self.member_id) or not result_row(connect,guild_id,self.result_id):
-                return await deny(interaction,"Select a valid official R6 result and player first.")
-            await interaction.response.send_modal(StatsModal(self.owner,self.result_id,self.member_id))
-        @discord.ui.button(label="Scoreboard Stats",style=discord.ButtonStyle.primary,row=2)
-        async def basic(self,interaction:discord.Interaction,button:discord.ui.Button):
-            await self.form(interaction)
 
     class OlderMatchModal(discord.ui.Modal):
         def __init__(self,owner):
-            super().__init__(title="R6 | Find older official result",timeout=300)
+            super().__init__(title="R6 | Find older game",timeout=300)
             self.owner=owner
             self.result_id=discord.ui.TextInput(label="Official result number",max_length=19)
             self.add_item(self.result_id)
         async def on_submit(self,interaction):
-            if not allowed(interaction,True,self.owner):
+            if not allowed(interaction,owner=self.owner) or not roster_member(interaction.guild,self.owner):
                 return await deny(interaction)
             try:
                 rid=int(self.result_id.value.strip())
                 row=result_row(connect,guild_id,rid) if 0<rid<=2**63-1 else None
             except ValueError:
                 row=None
-            if row is None:
-                return await deny(interaction,"That official R6 result was not found. Use Match History for its ID.")
-            await interaction.response.send_message(content="Select the player, then choose Scoreboard Stats. Only enter verified values.",view=EntryView(self.owner,[row],rid),ephemeral=True,allowed_mentions=mentions)
+            if row is None or not eligible_result(rid):
+                return await deny(interaction,"Recorded R6 screenshot result not found.")
+            await interaction.response.send_message("Select your game to submit your KDA.",view=EntryView(self.owner,[row]),ephemeral=True,allowed_mentions=mentions)
 
     class R6PerformancePanel(discord.ui.View):
         def __init__(self):
@@ -372,18 +314,18 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             if not allowed(interaction):
                 return await deny(interaction)
             await interaction.response.send_message(embed=overview(interaction.guild,None),view=ReportPeriod(interaction.user.id),ephemeral=True,allowed_mentions=mentions)
-        @discord.ui.button(label="Enter Player Stats",emoji="📝",style=discord.ButtonStyle.success,custom_id="oec:r6perf:enter",row=1)
+        @discord.ui.button(label="Submit My KDA",emoji="📝",style=discord.ButtonStyle.success,custom_id="oec:r6perf:enter",row=1)
         async def enter(self,interaction:discord.Interaction,button:discord.ui.Button):
-            if not allowed(interaction,True):
-                return await deny(interaction,"Only R6 captains or administrators can enter and edit stats.")
-            rows=query(connect,"SELECT * FROM results WHERE guild=? AND team='R6' ORDER BY id DESC LIMIT 25",(guild_id,))
+            if not allowed(interaction) or not roster_member(interaction.guild,interaction.user.id):
+                return await deny(interaction,"Only current R6 roster members can submit KDA.")
+            rows=query(connect,"SELECT r.* FROM results r WHERE r.guild=? AND r.team='R6' AND EXISTS(SELECT 1 FROM manual_scoreboards m WHERE m.guild=r.guild AND m.team='R6' AND m.result_id=r.id AND m.status='approved') ORDER BY r.id DESC LIMIT 25",(guild_id,))
             if not rows:
-                return await deny(interaction,"Record or approve a match result first.")
-            await interaction.response.send_message("Select the official match result and player, then choose Scoreboard Stats. Blank optional metrics mean unknown, not zero.",view=EntryView(interaction.user.id,rows),ephemeral=True,allowed_mentions=mentions)
+                return await deny(interaction,"A captain must record the game score first.")
+            await interaction.response.send_message("Select your game to enter your own KDA.",view=EntryView(interaction.user.id,rows),ephemeral=True,allowed_mentions=mentions)
         @discord.ui.button(label="Find Older Match",style=discord.ButtonStyle.secondary,custom_id="oec:r6perf:older",row=1)
         async def older(self,interaction:discord.Interaction,button:discord.ui.Button):
-            if not allowed(interaction,True):
-                return await deny(interaction,"Only R6 captains or administrators can edit stats.")
+            if not allowed(interaction) or not roster_member(interaction.guild,interaction.user.id):
+                return await deny(interaction,"Only current R6 roster members can submit KDA.")
             await interaction.response.send_modal(OlderMatchModal(interaction.user.id))
 
     @bot.listen("on_ready")
@@ -404,10 +346,9 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
             ch=private_channel(interaction.guild,"R6","match-results")
             if not ch or not ch.permissions_for(interaction.guild.me).read_message_history:
                 return await interaction.followup.send("Private R6 match-results is missing or inaccessible. No panel posted.",ephemeral=True)
-            embed=discord.Embed(title=title,description="Track verified performance across official R6 results. Select a player for their profile or view the current roster overview. Players can submit their own scoreboard data from approved screenshot replies. Captains review submissions or enter verified stats directly.",color=color)
-            embed.add_field(name="Scoreboard",value="Rounds, K/D/A, K/D ratio, kills/deaths/assists per round, KOST (%) and scoreboard points if known.",inline=False)
-            embed.add_field(name="How to track",value="Enter the scoreboard values and rounds played; leave KOST or points blank when unknown. No advanced round statistics are required.",inline=False)
-            embed.set_footer(text="No AI or paid API • Manual verified player stats • Periods use result recording dates")
+            embed=discord.Embed(title=title,description="Captains record the final game score. Every participating roster player, including the captain, submits their own kills, deaths and assists. Entries count immediately.",color=color)
+            embed.add_field(name="Player performance",value="Games recorded, total K/D/A, K/D ratio and kill differential. Use Player Profile or Team Overview to see totals.",inline=False)
+            embed.set_footer(text="No AI or paid API • Manual KDA")
             try:
                 saved=query(connect,"SELECT message FROM r6_performance_panels WHERE guild=? AND channel=?",(guild_id,ch.id))
                 existing=None
@@ -438,18 +379,10 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 await interaction.followup.send("Setup failed; rerun to retry. No existing matches deleted.",ephemeral=True)
 
     async def open_result_entry(interaction,result_id,self_submit=False):
-        if not allowed(interaction,not self_submit):
-            return await deny(interaction,"Only authorized R6 roster members or captains can enter stats.")
-        row=result_row(connect,guild_id,result_id)
-        if row is None:
-            return await deny(interaction,"Official R6 result not found.")
-        if self_submit:
-            if not roster_member(interaction.guild,interaction.user.id):
-                return await deny(interaction,"Only current R6 roster members can submit their own stats.")
-            current=stats_row(connect,guild_id,result_id,interaction.user.id)
-            if current and not current["pending"]:
-                return await deny(interaction,"Your scoreboard stats are already verified. Ask a captain to correct them.")
-            return await interaction.response.send_modal(StatsModal(interaction.user.id,result_id,interaction.user.id,True))
-        await interaction.response.send_message(f"Result #{result_id}: choose a roster player and open Scoreboard Stats. Use the same result for each player.",view=EntryView(interaction.user.id,[row],result_id),ephemeral=True,allowed_mentions=mentions)
+        if not allowed(interaction) or not roster_member(interaction.guild,interaction.user.id):
+            return await deny(interaction,"Only current R6 roster members can submit their own KDA.")
+        if not result_row(connect,guild_id,result_id) or not eligible_result(result_id):
+            return await deny(interaction,"A captain must record the screenshot result first.")
+        await interaction.response.send_modal(StatsModal(interaction.user.id,result_id))
 
     return open_result_entry

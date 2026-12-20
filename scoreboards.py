@@ -1,4 +1,4 @@
-"""Screenshot-based R6/CS2 match drafts. No scores become official without captain approval."""
+"""Screenshot-based R6/CS2 results. R6 captains record directly; CS2 retains review."""
 import asyncio
 import base64
 import hashlib
@@ -319,11 +319,13 @@ def manual_reserve(connect,guild_id,team,uploader,sha,now,opponent,map_name,ours
                             (guild_id,team,uploader,sha,now,opponent,map_name,ours,theirs,channel))
         return cursor.lastrowid
 
-def manual_published(connect,guild_id,entry,message,attachment):
+def manual_published(connect,guild_id,entry,message,attachment,record_by=None):
     with closing(prepare_db(connect)) as conn, conn:
         changed=conn.execute("UPDATE manual_scoreboards SET status='pending',message_id=?,attachment_id=? WHERE guild=? AND id=? AND status='publishing'",(message,attachment,guild_id,entry)).rowcount
         if changed!=1:
             raise ValueError("Submission reservation expired.")
+        if record_by is not None:
+            return record_r6_result(conn,guild_id,entry,record_by)
 
 def manual_failed(connect,guild_id,entry):
     with closing(prepare_db(connect)) as conn, conn:
@@ -367,7 +369,7 @@ def prompt_failed(connect,guild,channel,source,attachment):
     with closing(prepare_db(connect)) as conn,conn:
         conn.execute("DELETE FROM r6_scoreboard_prompts WHERE guild=? AND channel=? AND source_message=? AND attachment=? AND prompt_message IS NULL",(guild,channel,source,attachment))
 
-def manual_publish_prompt(connect,guild,entry,channel,prompt,attachment):
+def manual_publish_prompt(connect,guild,entry,channel,prompt,attachment,record_by=None):
     with closing(prepare_db(connect)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE")
         link=conn.execute("SELECT * FROM r6_scoreboard_prompts WHERE guild=? AND channel=? AND prompt_message=? AND attachment=?",(guild,channel,prompt,attachment)).fetchone()
@@ -381,6 +383,17 @@ def manual_publish_prompt(connect,guild,entry,channel,prompt,attachment):
         changed=conn.execute("UPDATE manual_scoreboards SET status='pending',message_id=?,attachment_id=? WHERE guild=? AND id=? AND channel_id=? AND status='publishing'",(prompt,attachment,guild,entry,channel)).rowcount
         if changed!=1:
             raise ValueError("Submission reservation expired.")
+        if record_by is not None:
+            return record_r6_result(conn,guild,entry,record_by)
+
+def record_r6_result(conn,guild,entry,record_by):
+    row=conn.execute("SELECT * FROM manual_scoreboards WHERE guild=? AND id=? AND team=\'R6\' AND status=\'pending\'",(guild,entry)).fetchone()
+    if not row:
+        raise ValueError("R6 submission unavailable.")
+    now=int(time.time())
+    result=conn.execute("INSERT INTO results(guild,team,opponent,our_score,their_score,map_name,creator,created) VALUES(?,?,?,?,?,?,?,?)",(guild,"R6",row["opponent"],row["ours"],row["theirs"],row["map_name"],record_by,now)).lastrowid
+    conn.execute("UPDATE manual_scoreboards SET status=\'approved\',reviewer=?,reviewed=?,result_id=? WHERE id=?",(record_by,now,result,entry))
+    return conn.execute("SELECT * FROM manual_scoreboards WHERE id=?",(entry,)).fetchone()
 
 def player_stat_snapshot(connect,guild,result_id):
     from r6_performance import query,BASIC
@@ -826,21 +839,26 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         status=row["status"]
         color=0x2DA76C if status=="approved" else 0xD44E59 if status=="rejected" else 0xF0B232
         label={"approved":"Approved","rejected":"Rejected","pending":"Awaiting captain review","publishing":"Awaiting captain review"}.get(status,status)
+        if row["team"]=="R6" and status=="approved":
+            label="Recorded"
         embed=discord.Embed(title=f"🏆 {row['team']} | Scoreboard #{row['id']} — {label}",
             description=f"OEC **{row['ours']} – {row['theirs']}** {discord.utils.escape_markdown(row['opponent'])}",color=color)
         embed.add_field(name="Map / series",value=discord.utils.escape_markdown(row["map_name"]),inline=False)
         embed.add_field(name="Submitted by",value=f"<@{row['uploader']}>",inline=True)
         if row["reviewer"]:
-            embed.add_field(name="Reviewed by",value=f"<@{row['reviewer']}>",inline=True)
+            if row["team"]!="R6" or row["reviewer"]!=row["uploader"]:
+                embed.add_field(name="Reviewed by",value=f"<@{row['reviewer']}>",inline=True)
         if row["reason"]:
             embed.add_field(name="Reason",value=discord.utils.escape_markdown(row["reason"]),inline=False)
         if row["result_id"]:
             embed.add_field(name="Official result",value=f"#{row['result_id']} • counted in team performance",inline=False)
         if row["result_id"] and row["team"]=="R6":
             rows,_,verified=player_stat_snapshot(connect,guild_id,row["result_id"])
-            label=f"✅ Verified by <@{verified['reviewer']}>" if verified else "⚪ Awaiting captain verification"
             pending=sum(r["pending"] for r in rows)
-            embed.add_field(name="Player stats",value=f"**{len(rows)} player entries recorded** · {pending} pending captain review\n{label}",inline=False)
+            value=f"✅ **{len(rows)-pending} player KDA submissions**"
+            if pending:
+                value+=f" · {pending} older pending entries need resubmission"
+            embed.add_field(name="Player KDA",value=value,inline=False)
         if "message_id" in row.keys() and row["message_id"]:
             prompt=prompt_lookup(connect,guild_id,row["channel_id"],row["message_id"])
             if prompt:
@@ -855,6 +873,9 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         await interaction.response.defer(ephemeral=True,thinking=True)
         channel=private_channel(interaction.guild,team,"match-results")
         row=manual_lookup(connect,guild_id,channel.id,message_id) if channel else None
+        if row and team=="R6" and row["team"]==team and row["status"]=="approved" and approved:
+            refreshed=await refresh_manual_message(interaction.guild,row["result_id"])
+            return await interaction.followup.send("Game score already recorded." + (" Controls refreshed." if refreshed else " Use the performance panel to submit KDA."),ephemeral=True)
         if not row or row["team"]!=team or row["status"]!="pending":
             return await interaction.followup.send("This submission is no longer pending.",ephemeral=True)
         try:
@@ -905,6 +926,9 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 return await deny(interaction,"This submission is no longer pending.")
             await interaction.response.send_modal(ManualRejectModal(interaction.message.id,interaction.user.id))
 
+    def may_submit_score(interaction,team):
+        return can_manage(interaction.user,team) if team=="R6" else (on_roster(interaction.user,team) or interaction.permissions.administrator)
+
     class ManualSubmitModal(discord.ui.Modal):
         def __init__(self,team,owner):
             super().__init__(title=f"{team} | Submit match scoreboard",timeout=300)
@@ -924,8 +948,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 self.add_item(self.screenshot)
         async def on_submit(self,interaction):
             team=manual_team(interaction)
-            if team!=self.team or interaction.user.id!=self.owner or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
-                return await deny(interaction,"Only this division's roster or administrators can submit.")
+            if team!=self.team or interaction.user.id!=self.owner or not may_submit_score(interaction,team):
+                return await deny(interaction,"Only R6 captains or administrators can submit R6 scores; CS2 roster submissions are unchanged.")
             opponent,map_name=self.opponent.value.strip(),self.map_name.value.strip()
             try:
                 ours,theirs=int(self.ours.value),int(self.theirs.value)
@@ -960,17 +984,23 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                     raise ValueError("Screenshot must be 5 MB or smaller.")
                 data=await attachment.read()
                 _,ext=image_type(data)
-                if manual_team(interaction)!=team or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
+                if manual_team(interaction)!=team or not may_submit_score(interaction,team):
                     raise ValueError("Team access changed. Nothing submitted.")
                 entry=manual_reserve(connect,guild_id,team,interaction.user.id,hashlib.sha256(data).hexdigest(),int(time.time()),opponent,map_name,ours,theirs,channel.id)
                 draft={"id":entry,"team":team,"status":"pending","opponent":opponent,"map_name":map_name,"ours":ours,"theirs":theirs,"uploader":interaction.user.id,"reviewer":None,"reason":None,"result_id":None}
                 message=await channel.send(embed=manual_embed(draft),file=discord.File(BytesIO(data),filename=f"manual-scoreboard-{entry}{ext}"),view=ManualReviewView(),allowed_mentions=mentions)
-                manual_published(connect,guild_id,entry,message.id,message.attachments[0].id)
+                recorded=manual_published(connect,guild_id,entry,message.id,message.attachments[0].id,interaction.user.id if team=="R6" else None)
             except (ValueError,sqlite3.Error,discord.HTTPException,IndexError) as error:
                 if entry is not None:
                     manual_failed(connect,guild_id,entry)
                 log.warning("Manual scoreboard submission stopped: %s",type(error).__name__)
                 return await interaction.followup.send(str(error) if isinstance(error,ValueError) else "Could not retain the submission. No result recorded; try again.",ephemeral=True)
+            if team=="R6":
+                try:
+                    await message.edit(embed=manual_embed(recorded),view=R6ApprovedStatsView(),allowed_mentions=mentions)
+                except discord.HTTPException:
+                    return await interaction.followup.send(f"Game score saved as result #{recorded['result_id']}; the post could not refresh. Use the player performance panel to submit KDA.",ephemeral=True)
+                return await interaction.followup.send(f"✅ Game score recorded as result #{recorded['result_id']}. Players can now submit their KDA. [View scoreboard]({message.jump_url})",ephemeral=True)
             await interaction.followup.send(f"Submitted scoreboard #{entry} for captain review. [View submission]({message.jump_url}). No AI used.",ephemeral=True,allowed_mentions=mentions)
 
     class ManualSubmissionPanel(discord.ui.View):
@@ -979,8 +1009,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         @discord.ui.button(label="Submit Scoreboard",emoji="📸",style=discord.ButtonStyle.primary,custom_id="oec:manual-score:submit")
         async def submit(self,interaction:discord.Interaction,button:discord.ui.Button):
             team=manual_team(interaction)
-            if not team or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
-                return await deny(interaction,"Only this division's roster or administrators can submit.")
+            if not team or not may_submit_score(interaction,team):
+                return await deny(interaction,"Only R6 captains or administrators can submit R6 scores; CS2 roster submissions are unchanged.")
             await interaction.response.send_modal(ManualSubmitModal(team,interaction.user.id))
 
 
@@ -989,10 +1019,10 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
 
     def prompt_embed(source,attachment):
         embed=discord.Embed(title="🛰️ R6 | Scoreboard action required",
-            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nEnter the final match score, then players can submit their own stats for captain verification.",color=0xF0B232)
+            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nCaptain: record the final game score. Players: submit your own kills, deaths and assists after the score is recorded.",color=0xF0B232)
         embed.add_field(name="Match result",value="⚪ Not entered",inline=True)
-        embed.add_field(name="Player statistics",value="⚪ Awaiting match approval",inline=True)
-        embed.set_footer(text="No AI • One verified result per screenshot")
+        embed.add_field(name="Player statistics",value="⚪ Awaiting game score",inline=True)
+        embed.set_footer(text="No AI • One recorded result per screenshot")
         return embed
 
     def r6_allowed(interaction,manage=False):
@@ -1028,8 +1058,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             for item in (self.opponent,self.map_name,self.ours,self.theirs):
                 self.add_item(item)
         async def on_submit(self,interaction):
-            if self.owner!=interaction.user.id or not r6_allowed(interaction):
-                return await deny(interaction,"Only R6 roster members and administrators can enter match details.")
+            if self.owner!=interaction.user.id or not r6_allowed(interaction,True):
+                return await deny(interaction,"Only R6 captains and administrators can record the game score.")
             try:
                 opponent,map_name=self.opponent.value.strip(),self.map_name.value.strip()
                 ours,theirs=int(self.ours.value),int(self.theirs.value)
@@ -1052,7 +1082,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                     if current and current["status"]!="rejected":
                         message=await channel.fetch_message(self.prompt_id)
                         view=R6ApprovedStatsView() if current["status"]=="approved" else ManualReviewView()
-                        if message.author.id==bot.user.id and r6_allowed(interaction):
+                        if message.author.id==bot.user.id and r6_allowed(interaction,True):
                             await message.edit(embed=manual_embed(current),view=view,allowed_mentions=mentions)
                         return await interaction.followup.send("This screenshot already has a submission. Its status was refreshed.",ephemeral=True)
                     message=await channel.fetch_message(self.prompt_id)
@@ -1064,26 +1094,26 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                         raise ValueError("Screenshot must be 5 MB or smaller.")
                     data=await attachment.read()
                     image_type(data)
-                    if not r6_allowed(interaction):
+                    if not r6_allowed(interaction,True):
                         raise ValueError("R6 access changed. Nothing submitted.")
                     entry=manual_reserve(connect,guild_id,"R6",interaction.user.id,hashlib.sha256(data).hexdigest(),int(time.time()),opponent,map_name,ours,theirs,channel.id)
-                    manual_publish_prompt(connect,guild_id,entry,channel.id,message.id,attachment.id)
+                    manual_publish_prompt(connect,guild_id,entry,channel.id,message.id,attachment.id,interaction.user.id)
                     published=True
                     row=manual_lookup(connect,guild_id,channel.id,message.id)
-                    await message.edit(embed=manual_embed(row),view=ManualReviewView(),allowed_mentions=mentions)
+                    await message.edit(embed=manual_embed(row),view=R6ApprovedStatsView(),allowed_mentions=mentions)
             except (ValueError,sqlite3.Error,discord.HTTPException) as error:
                 if entry is not None and not published:
                     manual_failed(connect,guild_id,entry)
                 return await interaction.followup.send(str(error) if isinstance(error,ValueError) else ("Submission saved. Use Enter Match Details again to refresh its controls." if published else "Unable to save; retry. No official result was recorded."),ephemeral=True)
-            await interaction.followup.send("Match details saved. Awaiting captain approval. No AI used.",ephemeral=True)
+            await interaction.followup.send("✅ Game score recorded. Players can now submit their own KDA.",ephemeral=True)
 
     class RawScoreboardView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
-        @discord.ui.button(label="Enter Match Details",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:enter")
+        @discord.ui.button(label="Record Game Score",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:enter")
         async def enter(self,interaction:discord.Interaction,button:discord.ui.Button):
-            if not r6_allowed(interaction) or not interaction.message:
-                return await deny(interaction,"Only R6 roster members and administrators can enter match details.")
+            if not r6_allowed(interaction,True) or not interaction.message:
+                return await deny(interaction,"Only R6 captains and administrators can record the game score.")
             prompt=prompt_lookup(connect,guild_id,interaction.channel_id,interaction.message.id)
             if not prompt:
                 return await deny(interaction,"Screenshot prompt not found.")
@@ -1100,77 +1130,49 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         return row if row and row["team"]=="R6" and row["status"]=="approved" and row["result_id"] else None
 
     def player_check_embed(row,rows,verified):
-        embed=discord.Embed(title=f"📊 R6 | Player entry check · Result #{row['result_id']}",
-            description=f"{len(rows)} player entries recorded · {sum(r['pending'] for r in rows)} pending • "+(f"✅ Verified by <@{verified['reviewer']}>" if verified else "⚪ Not verified"),color=0x2DA76C if verified else 0xF0B232)
-        lines=[]
-        for r in rows:
-            kost=f"{r['kost']:g}%" if r["kost"] is not None else "—"
-            points=r["points"] if r["points"] is not None else "—"
-            lines.append(f"{'🟡 Pending' if r['pending'] else '✅ Verified'} · <@{r['member']}> · {r['kills']}/{r['deaths']}/{r['assists']} · {r['rounds']} rounds · KOST {kost} · Pts {points}")
+        pending=sum(r["pending"] for r in rows)
+        embed=discord.Embed(title=f"📊 R6 | KDA check · Result #{row['result_id']}",
+            description=f"{len(rows)-pending} player submissions counted",color=0x2DA76C)
+        lines=[f"{'🟡 Resubmit' if r['pending'] else '✅ Submitted'} · <@{r['member']}> · {r['kills']}/{r['deaths']}/{r['assists']}" for r in rows]
         for i in range(0,min(len(lines),50),5):
-            embed.add_field(name="Recorded scoreboard entries" if i==0 else "Continued",value="\n".join(lines[i:i+5]),inline=False)
+            embed.add_field(name="K/D/A" if i==0 else "Continued",value="\n".join(lines[i:i+5]),inline=False)
         if not rows:
-            embed.add_field(name="No entries",value="A captain must enter the player data using Enter Player Stats.",inline=False)
-        if len(rows)>50:
-            embed.add_field(name="Too many entries",value="Review and correct the official result before verification.",inline=False)
-        embed.set_footer(text="Compare the names and stats with the screenshot. Unknown KOST or points are shown as —.")
+            embed.add_field(name="No entries yet",value="Each player, including the captain, submits their own KDA.",inline=False)
+        embed.set_footer(text="Player-submitted stats • No additional approval required")
         return embed
 
-    class VerifyStatsModal(discord.ui.Modal):
-        def __init__(self,owner,result_id,fingerprint,count):
-            super().__init__(title="Verify completed player stats",timeout=300)
-            self.owner,self.result_id,self.fingerprint=owner,result_id,fingerprint
-            self.expected=discord.ui.TextInput(label="Players shown on OEC scoreboard",default="5",max_length=2,placeholder="Usually 5")
-            self.confirm=discord.ui.TextInput(label="Type VERIFIED after comparing stats",max_length=8)
-            self.add_item(self.expected);self.add_item(self.confirm)
-        async def on_submit(self,interaction):
-            if interaction.user.id!=self.owner or not r6_allowed(interaction,True):
-                return await deny(interaction,"Only R6 captains and administrators can verify.")
-            try:
-                expected=int(self.expected.value.strip())
-                if self.confirm.value.strip().upper()!="VERIFIED":
-                    raise ValueError("Type VERIFIED after reviewing every player's scoreboard data.")
-                verify_player_stats(connect,guild_id,self.result_id,expected,interaction.user.id,self.fingerprint)
-            except (ValueError,sqlite3.Error) as error:
-                return await deny(interaction,str(error) if isinstance(error,ValueError) else "Unable to verify. Try again.")
-            await interaction.response.defer(ephemeral=True,thinking=True)
-            refreshed=await refresh_manual_message(interaction.guild,self.result_id)
-            await interaction.followup.send("✅ Player stats verified." if refreshed else "Verification saved; use Check Player Stats to see current status.",ephemeral=True)
+    async def submit_own_kda(interaction):
+        row=approved_r6_row(interaction)
+        if not row or open_r6_entry is None:
+            return await deny(interaction,"Recorded R6 result not available.")
+        await open_r6_entry(interaction,row["result_id"],self_submit=True)
 
     class R6ApprovedStatsView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
-        @discord.ui.button(label="Enter Player Stats",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:player")
+        @discord.ui.button(label="Submit My KDA",emoji="🎮",style=discord.ButtonStyle.primary,custom_id="oec:r6score:player")
         async def enter_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
-            row=approved_r6_row(interaction)
-            if not row or open_r6_entry is None:
-                return await deny(interaction,"Approved R6 result not available.")
-            if r6_allowed(interaction,True):
-                await open_r6_entry(interaction,row["result_id"])
-            else:
-                await open_r6_entry(interaction,row["result_id"],self_submit=True)
-        @discord.ui.button(label="Submit My Stats",emoji="🎮",style=discord.ButtonStyle.primary,custom_id="oec:r6score:self")
-        async def my_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
-            row=approved_r6_row(interaction)
-            if not row or open_r6_entry is None:
-                return await deny(interaction,"Approved R6 result not available.")
-            await open_r6_entry(interaction,row["result_id"],self_submit=True)
-        @discord.ui.button(label="Check Player Stats",emoji="📊",style=discord.ButtonStyle.secondary,custom_id="oec:r6score:check")
+            await submit_own_kda(interaction)
+        @discord.ui.button(label="Check KDA",emoji="📊",style=discord.ButtonStyle.secondary,custom_id="oec:r6score:check")
         async def check_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             row=approved_r6_row(interaction)
             if not row:
-                return await deny(interaction,"Approved R6 result not available.")
+                return await deny(interaction,"Recorded R6 result not available.")
             rows,_,verified=player_stat_snapshot(connect,guild_id,row["result_id"])
             await interaction.response.send_message(embed=player_check_embed(row,rows,verified),ephemeral=True,allowed_mentions=mentions)
-        @discord.ui.button(label="Verify Stats",emoji="✅",style=discord.ButtonStyle.success,custom_id="oec:r6score:verify")
+
+    class LegacyR6StatsView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+        @discord.ui.button(label="Submit My Stats",custom_id="oec:r6score:self")
+        async def my_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await submit_own_kda(interaction)
+        @discord.ui.button(label="Verify Stats",custom_id="oec:r6score:verify")
         async def verify_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             row=approved_r6_row(interaction)
-            if not row or not r6_allowed(interaction,True):
-                return await deny(interaction,"Only R6 captains or administrators can verify stats.")
-            rows,fingerprint,_=player_stat_snapshot(connect,guild_id,row["result_id"])
-            if not rows:
-                return await deny(interaction,"Enter player stats first.")
-            await interaction.response.send_modal(VerifyStatsModal(interaction.user.id,row["result_id"],fingerprint,len(rows)))
+            if not row:
+                return await deny(interaction,"Recorded R6 result not available.")
+            await interaction.response.edit_message(embed=manual_embed(row),view=R6ApprovedStatsView(),allowed_mentions=mentions)
 
     @bot.listen("on_r6_player_stats_saved")
     async def update_scoreboard_status(saved_guild,result_id):
@@ -1265,6 +1267,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             bot.add_view(ManualReviewView())
             bot.add_view(RawScoreboardView())
             bot.add_view(R6ApprovedStatsView())
+            bot.add_view(LegacyR6StatsView())
             manual_views_registered=True
         log.info("Manual scoreboard submission and R6 screenshot prompts ready (native upload: %s)",native_upload)
 
@@ -1285,6 +1288,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                     title=f"{manual_title} | {team}"
                     instructions="Click Submit Scoreboard, attach your final scoreboard and enter opponent, map and final scores." if native_upload else "Post one scoreboard screenshot here, copy its message link, then click Submit Scoreboard and enter match details and the link."
                     embed=discord.Embed(title=title,description=instructions+"\n\nA captain or administrator checks the image before approving or rejecting. Approved scores count in Match History and Performance. Rejected submissions can be corrected and resubmitted.",color=colors[team])
+                    if team=="R6":
+                        embed.description="Post the screenshot in this channel. A captain records the final game score using the bot reply, then every participating player (including the captain) submits their own KDA. No additional approvals."
                     embed.set_footer(text="Free manual submission • No AI • Player K/D/A is not extracted")
                     old=None
                     with closing(prepare_db(connect)) as conn:
