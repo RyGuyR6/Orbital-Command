@@ -890,6 +890,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         except (ValueError,sqlite3.Error,discord.HTTPException) as error:
             log.exception("Manual scoreboard review failed")
             return await interaction.followup.send(str(error) if isinstance(error,ValueError) else "Could not complete review. Check the result history before retrying.",ephemeral=True)
+        if approved and team=="R6":
+            bot.dispatch("r6_result_saved",guild_id)
         try:
             view=R6ApprovedStatsView() if approved and team=="R6" else RawScoreboardView() if not approved and prompt else None
             await message.edit(embed=manual_embed(updated),view=view,allowed_mentions=mentions)
@@ -996,6 +998,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 log.warning("Manual scoreboard submission stopped: %s",type(error).__name__)
                 return await interaction.followup.send(str(error) if isinstance(error,ValueError) else "Could not retain the submission. No result recorded; try again.",ephemeral=True)
             if team=="R6":
+                bot.dispatch("r6_result_saved",guild_id)
                 try:
                     await message.edit(embed=manual_embed(recorded),view=R6ApprovedStatsView(),allowed_mentions=mentions)
                 except discord.HTTPException:
@@ -1019,7 +1022,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
 
     def prompt_embed(source,attachment):
         embed=discord.Embed(title="🛰️ R6 | Scoreboard action required",
-            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nCaptain: record the final game score. Players: submit your own kills, deaths and assists after the score is recorded.",color=0xF0B232)
+            description=f"[View original screenshot]({source.jump_url}) • {discord.utils.escape_markdown(attachment.filename[:100])}\nCaptain: click Submit Score. Every participating player (including captain): click Submit My KDA after the score is submitted. Results feed into the R6 stats channel.",color=0xF0B232)
         embed.add_field(name="Match result",value="⚪ Not entered",inline=True)
         embed.add_field(name="Player statistics",value="⚪ Awaiting game score",inline=True)
         embed.set_footer(text="No AI • One recorded result per screenshot")
@@ -1081,7 +1084,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                     current=manual_lookup(connect,guild_id,channel.id,self.prompt_id)
                     if current and current["status"]!="rejected":
                         message=await channel.fetch_message(self.prompt_id)
-                        view=R6ApprovedStatsView() if current["status"]=="approved" else ManualReviewView()
+                        view=RawScoreboardView()
                         if message.author.id==bot.user.id and r6_allowed(interaction,True):
                             await message.edit(embed=manual_embed(current),view=view,allowed_mentions=mentions)
                         return await interaction.followup.send("This screenshot already has a submission. Its status was refreshed.",ephemeral=True)
@@ -1099,6 +1102,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                     entry=manual_reserve(connect,guild_id,"R6",interaction.user.id,hashlib.sha256(data).hexdigest(),int(time.time()),opponent,map_name,ours,theirs,channel.id)
                     manual_publish_prompt(connect,guild_id,entry,channel.id,message.id,attachment.id,interaction.user.id)
                     published=True
+                    bot.dispatch("r6_result_saved",guild_id)
                     row=manual_lookup(connect,guild_id,channel.id,message.id)
                     await message.edit(embed=manual_embed(row),view=R6ApprovedStatsView(),allowed_mentions=mentions)
             except (ValueError,sqlite3.Error,discord.HTTPException) as error:
@@ -1110,18 +1114,24 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
     class RawScoreboardView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
-        @discord.ui.button(label="Record Game Score",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:enter")
+        @discord.ui.button(label="Submit Score",emoji="📝",style=discord.ButtonStyle.primary,custom_id="oec:r6score:enter")
         async def enter(self,interaction:discord.Interaction,button:discord.ui.Button):
             if not r6_allowed(interaction,True) or not interaction.message:
-                return await deny(interaction,"Only R6 captains and administrators can record the game score.")
+                return await deny(interaction,"Only R6 captains and administrators can submit the game score.")
+            row=manual_lookup(connect,guild_id,interaction.channel_id,interaction.message.id)
+            if row and row["team"]=="R6":
+                if row["status"]=="approved":
+                    return await deny(interaction,"✅ Game score already submitted. Players can submit their KDA.")
+                if row["status"]=="pending":
+                    return await manual_review_action(interaction,interaction.message.id,True)
             prompt=prompt_lookup(connect,guild_id,interaction.channel_id,interaction.message.id)
             if not prompt:
                 return await deny(interaction,"Screenshot prompt not found.")
-            row=manual_lookup(connect,guild_id,interaction.channel_id,interaction.message.id)
-            if row and row["status"]!="rejected":
-                view=R6ApprovedStatsView() if row["status"]=="approved" else ManualReviewView()
-                return await interaction.response.edit_message(embed=manual_embed(row),view=view,allowed_mentions=mentions)
             await interaction.response.send_modal(RawScoreboardModal(interaction.user.id,interaction.message.id))
+
+        @discord.ui.button(label="Submit My KDA",emoji="🎮",style=discord.ButtonStyle.success,custom_id="oec:r6score:player")
+        async def kda(self,interaction:discord.Interaction,button:discord.ui.Button):
+            await submit_own_kda(interaction)
 
     def approved_r6_row(interaction):
         if not r6_allowed(interaction) or not interaction.message:
@@ -1144,14 +1154,16 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
     async def submit_own_kda(interaction):
         row=approved_r6_row(interaction)
         if not row or open_r6_entry is None:
-            return await deny(interaction,"Recorded R6 result not available.")
+            return await deny(interaction,"The captain must submit the game score first. Then submit your own KDA here.")
         await open_r6_entry(interaction,row["result_id"],self_submit=True)
 
-    class R6ApprovedStatsView(discord.ui.View):
+    R6ApprovedStatsView = RawScoreboardView
+
+    class LegacyR6StatsView(discord.ui.View):
         def __init__(self):
             super().__init__(timeout=None)
-        @discord.ui.button(label="Submit My KDA",emoji="🎮",style=discord.ButtonStyle.primary,custom_id="oec:r6score:player")
-        async def enter_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
+        @discord.ui.button(label="Submit My Stats",custom_id="oec:r6score:self")
+        async def my_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             await submit_own_kda(interaction)
         @discord.ui.button(label="Check KDA",emoji="📊",style=discord.ButtonStyle.secondary,custom_id="oec:r6score:check")
         async def check_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
@@ -1160,13 +1172,6 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 return await deny(interaction,"Recorded R6 result not available.")
             rows,_,verified=player_stat_snapshot(connect,guild_id,row["result_id"])
             await interaction.response.send_message(embed=player_check_embed(row,rows,verified),ephemeral=True,allowed_mentions=mentions)
-
-    class LegacyR6StatsView(discord.ui.View):
-        def __init__(self):
-            super().__init__(timeout=None)
-        @discord.ui.button(label="Submit My Stats",custom_id="oec:r6score:self")
-        async def my_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
-            await submit_own_kda(interaction)
         @discord.ui.button(label="Verify Stats",custom_id="oec:r6score:verify")
         async def verify_stats(self,interaction:discord.Interaction,button:discord.ui.Button):
             row=approved_r6_row(interaction)
@@ -1259,17 +1264,84 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             log.exception("Historical R6 prompt backfill stopped")
             await interaction.followup.send(f"Backfill stopped after {posted} reminders. No match results created. Rerun preview before retrying.",ephemeral=True)
 
+    history_refresh_started=False
+
+    async def refresh_r6_history(guild):
+        ch=private_channel(guild,"R6","match-results")
+        if not ch or not ch.permissions_for(guild.me).read_message_history:
+            log.warning("R6 historical scoreboard refresh skipped: private channel unavailable")
+            return
+        if get_mode(connect,guild_id)=="auto" and api_key():
+            log.warning("R6 historical scoreboard refresh skipped: AI workflow active")
+            return
+        posted=edited=0
+        async with raw_prompt_lock:
+            with closing(prepare_db(connect)) as conn:
+                prompts={(r["source_message"],r["attachment"]):r["prompt_message"] for r in conn.execute("SELECT * FROM r6_scoreboard_prompts WHERE guild=? AND channel=? AND prompt_message IS NOT NULL",(guild_id,ch.id))}
+                manual={r["message_id"]:r for r in conn.execute("SELECT * FROM manual_scoreboards WHERE guild=? AND team='R6' AND channel_id=? AND message_id IS NOT NULL AND status IN ('pending','approved','rejected')",(guild_id,ch.id))}
+                ai={(r["message_id"],r["attachment_id"]) for r in conn.execute("SELECT message_id,attachment_id FROM scoreboard_drafts WHERE guild=? AND team='R6' AND channel_id=? AND status IN ('processing','pending','approved')",(guild_id,ch.id))}
+            async for source in ch.history(limit=None,oldest_first=True):
+                if private_channel(guild,"R6","match-results")!=ch:
+                    raise ValueError("R6 privacy changed during history refresh")
+                if source.id in manual and source.author.id==bot.user.id:
+                    row=manual[source.id]
+                    labels=[getattr(b,"label",None) for ar in source.components for b in ar.children]
+                    if labels!=["Submit Score","Submit My KDA"]:
+                        await source.edit(embed=manual_embed(row),view=RawScoreboardView(),allowed_mentions=mentions)
+                        edited+=1
+                    continue
+                imported=source.author.id==bot.user.id and any((e.footer.text or "").startswith("OEC historical scoreboard source:") for e in source.embeds)
+                if source.webhook_id or (source.author.bot and not imported):
+                    continue
+                for attachment in source.attachments:
+                    key=(source.id,attachment.id)
+                    if not attachment.filename.lower().endswith((".png",".jpg",".jpeg",".webp")) or not 0<attachment.size<=MAX_IMAGE or key in ai:
+                        continue
+                    existing=prompts.get(key)
+                    if existing:
+                        if existing in manual:
+                            continue
+                        try:
+                            msg=await ch.fetch_message(existing)
+                        except discord.NotFound:
+                            # Do not silently create a duplicate record when a previous prompt was deleted.
+                            continue
+                        labels=[getattr(b,"label",None) for ar in msg.components for b in ar.children]
+                        if msg.author.id==bot.user.id and labels!=["Submit Score","Submit My KDA"]:
+                            await msg.edit(embed=prompt_embed(source,attachment),view=RawScoreboardView(),allowed_mentions=mentions)
+                            edited+=1
+                        continue
+                    if not prompt_reserve(connect,guild_id,ch.id,source.id,attachment.id,int(time.time())):
+                        continue
+                    try:
+                        reply=await source.reply(embed=prompt_embed(source,attachment),view=RawScoreboardView(),mention_author=False,allowed_mentions=mentions)
+                        prompt_finish(connect,guild_id,ch.id,source.id,attachment.id,reply.id)
+                        posted+=1
+                    except discord.HTTPException:
+                        prompt_failed(connect,guild_id,ch.id,source.id,attachment.id)
+                        raise
+        log.info("R6 scoreboard history refresh complete: %s new replies, %s updated replies",posted,edited)
+
+    async def run_history_refresh(guild):
+        try:
+            await refresh_r6_history(guild)
+        except (discord.HTTPException,sqlite3.Error,ValueError):
+            log.exception("R6 history refresh stopped; existing results preserved")
+
     @bot.listen("on_ready")
     async def manual_scoreboards_ready():
-        nonlocal manual_views_registered
+        nonlocal manual_views_registered,history_refresh_started
         if not manual_views_registered:
             bot.add_view(ManualSubmissionPanel())
             bot.add_view(ManualReviewView())
             bot.add_view(RawScoreboardView())
-            bot.add_view(R6ApprovedStatsView())
             bot.add_view(LegacyR6StatsView())
             manual_views_registered=True
         log.info("Manual scoreboard submission and R6 screenshot prompts ready (native upload: %s)",native_upload)
+        guild=bot.get_guild(guild_id)
+        if guild and not history_refresh_started:
+            history_refresh_started=True
+            asyncio.create_task(run_history_refresh(guild))
 
     @bot.tree.command(name="setup_manual_scoreboards",description="Post or refresh free scoreboard submission panels in both private divisions")
     @app_commands.default_permissions(administrator=True)

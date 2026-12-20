@@ -38,6 +38,8 @@ def prepare(connect):
     if "pending" not in {r["name"] for r in conn.execute("PRAGMA table_info(r6_player_performance)")}:
         conn.execute("ALTER TABLE r6_player_performance ADD COLUMN pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0,1))")
         conn.commit()
+    conn.execute("CREATE TABLE IF NOT EXISTS r6_stats_dashboard (guild INTEGER PRIMARY KEY, channel INTEGER NOT NULL, message INTEGER NOT NULL)")
+    conn.commit()
     return conn
 
 def query(connect,sql,params=()):
@@ -328,13 +330,145 @@ def register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on
                 return await deny(interaction,"Only current R6 roster members can submit KDA.")
             await interaction.response.send_modal(OlderMatchModal(interaction.user.id))
 
+    stats_title="📊 R6 | Team Stats"
+    stats_lock=asyncio.Lock()
+    stats_task=None
+
+    def dashboard_embeds(guild):
+        results=query(connect,"SELECT * FROM results WHERE guild=? AND team='R6' ORDER BY id DESC",(guild.id,))
+        rows=performance_rows(connect,guild.id)
+        wins=sum(r["our_score"]>r["their_score"] for r in results)
+        losses=sum(r["our_score"]<r["their_score"] for r in results)
+        draws=len(results)-wins-losses
+        ours=sum(r["our_score"] for r in results)
+        theirs=sum(r["their_score"] for r in results)
+        rate=f"{wins/len(results):.1%}" if results else "—"
+        embed=discord.Embed(title=stats_title,description="All-time recorded R6 results • Updated automatically",color=color)
+        embed.add_field(name="Games",value=str(len(results)),inline=True)
+        embed.add_field(name="W / L / D",value=f"{wins} / {losses} / {draws}",inline=True)
+        embed.add_field(name="Win rate",value=rate,inline=True)
+        embed.add_field(name="Score for / against",value=f"{ours} / {theirs} ({ours-theirs:+})",inline=True)
+        total=aggregate(rows)
+        embed.add_field(name="Team submitted K/D/A",value=f"{total['kills']} / {total['deaths']} / {total['assists']}\nK/D: {fmt_rate(total['kd'])} • {total['n']} player-game entries",inline=False)
+        if results:
+            lines=[f"#{r['id']} · {discord.utils.escape_markdown(str(r['map_name'])[:35])} vs {discord.utils.escape_markdown(str(r['opponent'])[:45])} · **{r['our_score']}–{r['their_score']}**" for r in results[:5]]
+            embed.add_field(name="Recent games",value="\n".join(lines)[:1024],inline=False)
+        maps={}
+        for r in results:
+            key=str(r["map_name"]).casefold()
+            item=maps.setdefault(key,[str(r["map_name"]),0,0,0])
+            item[1]+=r["our_score"]>r["their_score"]
+            item[2]+=r["our_score"]<r["their_score"]
+            item[3]+=r["our_score"]==r["their_score"]
+        if maps:
+            lines=[f"{discord.utils.escape_markdown(x[0][:40])} · {x[1]}W / {x[2]}L / {x[3]}D" for x in sorted(maps.values(),key=lambda x:(-sum(x[1:]),x[0].casefold()))[:12]]
+            embed.add_field(name="Map / series records",value="\n".join(lines)[:1024],inline=False)
+        embed.set_footer(text="KDA totals include only submitted entries; missing stats are not treated as zero.")
+        players=overview(guild,None)
+        players.title="🎮 R6 | Player Stats"
+        players.description="Current roster • All-time submitted K/D/A • Games = submitted game entries"
+        players.set_footer(text="Submit your game stats using the buttons attached to each scoreboard reply.")
+        return [embed,players]
+
+    async def ensure_stats_channel(guild,create=False):
+        match=private_channel(guild,"R6","match-results")
+        role=unique_role(guild,"R6 Team")
+        if not match or not match.category or not role:
+            return None
+        existing=private_channel(guild,"R6","stats")
+        if existing:
+            return existing
+        # Do not replace or broaden access to an existing channel with an unsafe layout.
+        named=[ch for ch in match.category.channels if ch.name.casefold().replace(" ","").split("・")[-1]=="stats" or ch.name.casefold()=="stats"]
+        if named or not create or not guild.me.guild_permissions.manage_channels:
+            return None
+        overwrites={
+            guild.default_role:discord.PermissionOverwrite(view_channel=False),
+            role:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=False,create_public_threads=False,create_private_threads=False,send_messages_in_threads=False),
+            guild.me:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,embed_links=True,manage_messages=True)}
+        ch=await guild.create_text_channel("stats",category=match.category,overwrites=overwrites,topic="R6 team and player statistics • Automatically updated from match-results",reason="OEC private R6 stats dashboard")
+        return ch if private_channel(guild,"R6","stats")==ch else None
+
+    async def refresh_stats(guild,create=False):
+        async with stats_lock:
+            ch=await ensure_stats_channel(guild,create)
+            if not ch or not ch.permissions_for(guild.me).read_message_history:
+                return None
+            saved=query(connect,"SELECT * FROM r6_stats_dashboard WHERE guild=? AND channel=?",(guild_id,ch.id))
+            msg=None
+            if saved:
+                try:
+                    candidate=await ch.fetch_message(saved[0]["message"])
+                    if candidate.author.id==bot.user.id and any(e.title==stats_title for e in candidate.embeds):
+                        msg=candidate
+                except discord.NotFound:
+                    pass
+            if not msg:
+                async for candidate in ch.history(limit=50):
+                    if candidate.author.id==bot.user.id and any(e.title==stats_title for e in candidate.embeds):
+                        msg=candidate
+                        break
+            if private_channel(guild,"R6","stats")!=ch:
+                return None
+            embeds=dashboard_embeds(guild)
+            if msg:
+                if [e.to_dict() for e in msg.embeds]!=[e.to_dict() for e in embeds]:
+                    msg=await msg.edit(embeds=embeds,allowed_mentions=mentions)
+            else:
+                msg=await ch.send(embeds=embeds,allowed_mentions=mentions)
+            with closing(prepare(connect)) as conn,conn:
+                conn.execute("INSERT OR REPLACE INTO r6_stats_dashboard VALUES(?,?,?)",(guild_id,ch.id,msg.id))
+            return ch
+
+    async def stats_refresh_loop(guild):
+        while not bot.is_closed():
+            try:
+                ch=await refresh_stats(guild,create=True)
+                if ch:
+                    log.info("R6 stats dashboard ready in channel %s",ch.id)
+                else:
+                    log.warning("R6 stats dashboard unavailable: private channel validation failed")
+            except (discord.HTTPException,sqlite3.Error,ValueError):
+                log.exception("R6 stats dashboard refresh failed")
+            await asyncio.sleep(300)
+
+    @bot.listen("on_r6_result_saved")
+    async def stats_result_saved(saved_guild):
+        if saved_guild==guild_id:
+            guild=bot.get_guild(guild_id)
+            if guild:
+                try:
+                    await refresh_stats(guild,create=True)
+                except (discord.HTTPException,sqlite3.Error,ValueError):
+                    log.exception("R6 result stats refresh failed")
+
+    @bot.listen("on_r6_player_stats_saved")
+    async def stats_player_saved(saved_guild,result_id):
+        await stats_result_saved(saved_guild)
+
+    @bot.tree.command(name="setup_r6_stats",description="Create or refresh the private R6 stats channel dashboard")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_r6_stats(interaction:discord.Interaction):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can set up stats.")
+        await interaction.response.defer(ephemeral=True)
+        try:
+            ch=await refresh_stats(interaction.guild,create=True)
+            await interaction.followup.send(f"R6 stats dashboard ready in {ch.mention}." if ch else "Private stats channel validation failed; no stats posted.",ephemeral=True)
+        except (discord.HTTPException,sqlite3.Error,ValueError):
+            log.exception("R6 stats setup failed")
+            await interaction.followup.send("Stats setup failed; check private channel permissions and retry.",ephemeral=True)
+
     @bot.listen("on_ready")
     async def r6_performance_ready():
-        nonlocal registered
+        nonlocal registered,stats_task
         if not registered:
             bot.add_view(R6PerformancePanel())
             registered=True
         log.info("R6 player performance controls ready")
+        guild=bot.get_guild(guild_id)
+        if guild and (stats_task is None or stats_task.done()):
+            stats_task=asyncio.create_task(stats_refresh_loop(guild))
 
     @bot.tree.command(name="setup_r6_player_performance",description="Post or refresh the private R6 player performance dashboard")
     @app_commands.default_permissions(administrator=True)
