@@ -1849,6 +1849,44 @@ async def provision_zomboid_on_ready():
         log.exception("Project Zomboid setup stopped; use /setup_project_zomboid after reviewing the inventory")
 
 
+# One-time requested ordering change: keep Zomboid separate, immediately below CS2.
+async def position_zomboid_after_cs2(guild):
+    inventory=await guild._state.http.get_all_guild_channels(guild.id)
+    raw_team_channel_inventory(inventory)
+    categories=sorted((row for row in inventory if row["type"]==4),key=lambda row:(row["position"],int(row["id"])))
+    pz=[row for row in categories if category_key(row["name"])==ZOMBOID_CATEGORY]
+    cs2=[row for row in categories if category_key(row["name"])==TEAM_CATEGORIES["CS2"]]
+    if len(pz)!=1 or len(cs2)!=1:
+        raise ValueError("Expected exactly one Project Zomboid and CS2 category.")
+    if categories.index(pz[0])==categories.index(cs2[0])+1:
+        return int(pz[0]["id"])
+    pz_cat=await guild.fetch_channel(int(pz[0]["id"]))
+    cs2_cat=await guild.fetch_channel(int(cs2[0]["id"]))
+    if not isinstance(pz_cat,discord.CategoryChannel) or not isinstance(cs2_cat,discord.CategoryChannel):
+        raise ValueError("Category type changed.")
+    await pz_cat.move(after=cs2_cat,reason="OEC requested category order: Project Zomboid below CS2")
+    current=await guild._state.http.get_all_guild_channels(guild.id)
+    ordered=[int(row["id"]) for row in sorted((row for row in current if row["type"]==4),key=lambda row:(row["position"],int(row["id"])))]
+    if ordered.index(pz_cat.id)!=ordered.index(cs2_cat.id)+1:
+        raise ValueError("Discord did not confirm the requested category order.")
+    return pz_cat.id
+
+@bot.listen("on_ready")
+async def apply_zomboid_order_once():
+    guild=bot.get_guild(LOBBY_GUILD)
+    if not guild:
+        return
+    marker=Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")/"oec-zomboid-below-cs2"
+    if marker.exists():
+        return
+    try:
+        category_id=await position_zomboid_after_cs2(guild)
+        marker.parent.mkdir(parents=True,exist_ok=True)
+        marker.write_text(str(category_id),encoding="utf-8")
+        log.info("Project Zomboid category %s confirmed directly below CS2 Division",category_id)
+    except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError):
+        log.exception("Project Zomboid category move failed; no channel permissions changed")
+
 from server_backups import register_backups
 
 backup_layout = dict(LAYOUT)
