@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import urllib.error
@@ -64,6 +65,18 @@ def prepare_db(connect):
             name TEXT NOT NULL, name_key TEXT NOT NULL, kills INTEGER, deaths INTEGER,
             assists INTEGER, score INTEGER, adr INTEGER,
             PRIMARY KEY(result_id,name_key));
+        CREATE TABLE IF NOT EXISTS manual_scoreboards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, team TEXT NOT NULL,
+            uploader INTEGER NOT NULL, sha256 TEXT NOT NULL, created INTEGER NOT NULL,
+            opponent TEXT NOT NULL, map_name TEXT NOT NULL, ours INTEGER NOT NULL, theirs INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL, message_id INTEGER UNIQUE, attachment_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'publishing', reviewer INTEGER, reviewed INTEGER,
+            reason TEXT, result_id INTEGER UNIQUE REFERENCES results(id));
+        CREATE UNIQUE INDEX IF NOT EXISTS manual_scoreboard_active_hash ON manual_scoreboards(guild,team,sha256)
+            WHERE status IN ('publishing','pending','approved');
+        CREATE TABLE IF NOT EXISTS manual_scoreboard_panels (
+            guild INTEGER NOT NULL, channel INTEGER NOT NULL, message INTEGER NOT NULL,
+            PRIMARY KEY(guild,channel));
         CREATE INDEX IF NOT EXISTS scoreboard_stats_idx ON scoreboard_player_stats(guild,team,name_key);
     """)
     return conn
@@ -92,6 +105,9 @@ def fetch_draft(connect,guild_id,draft_id):
 def reserve(connect,guild_id,team,uploader,sha,now,channel_id=None,message_id=None,attachment_id=None):
     with closing(prepare_db(connect)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        manual = conn.execute("SELECT id,status FROM manual_scoreboards WHERE guild=? AND team=? AND sha256=? AND status IN ('publishing','pending','approved')",(guild_id,team,sha)).fetchone()
+        if manual:
+            return None, f"This screenshot already has a manual submission #{manual['id']} ({manual['status']}). No AI scan started."
         previous = conn.execute("SELECT id,status FROM scoreboard_drafts WHERE guild=? AND team=? AND sha256=?",(guild_id,team,sha)).fetchone()
         if previous:
             return None, f"This exact screenshot has already been submitted as draft #{previous['id']} ({previous['status']})."
@@ -276,6 +292,53 @@ def reject(connect,guild_id,draft_id,reviewer,reason):
         return conn.execute("UPDATE scoreboard_drafts SET status='rejected',reviewer=?,reviewed=?,reason=? WHERE guild=? AND id=? AND status='pending'",
                             (reviewer,int(time.time()),reason,guild_id,draft_id)).rowcount==1
 
+
+
+def manual_reserve(connect,guild_id,team,uploader,sha,now,opponent,map_name,ours,theirs,channel):
+    with closing(prepare_db(connect)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A stale reservation never created an official result. Permit a retry after 15 minutes.
+        conn.execute("UPDATE manual_scoreboards SET status='failed',reason='Interrupted publication' WHERE guild=? AND status='publishing' AND created<?",(guild_id,now-900))
+        existing=conn.execute("SELECT id,status FROM manual_scoreboards WHERE guild=? AND team=? AND sha256=? AND status IN ('publishing','pending','approved')",(guild_id,team,sha)).fetchone()
+        if existing:
+            raise ValueError(f"This exact screenshot already has submission #{existing['id']} ({existing['status']}).")
+        existing=conn.execute("SELECT id,status FROM scoreboard_drafts WHERE guild=? AND team=? AND sha256=? AND status IN ('processing','pending','approved')",(guild_id,team,sha)).fetchone()
+        if existing:
+            raise ValueError(f"This screenshot already has AI draft #{existing['id']} ({existing['status']}).")
+        if conn.execute("SELECT COUNT(*) FROM manual_scoreboards WHERE guild=? AND uploader=? AND created>?",(guild_id,uploader,now-600)).fetchone()[0]>=5:
+            raise ValueError("Please wait before submitting more than five scoreboards in ten minutes.")
+        cursor=conn.execute("INSERT INTO manual_scoreboards(guild,team,uploader,sha256,created,opponent,map_name,ours,theirs,channel_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (guild_id,team,uploader,sha,now,opponent,map_name,ours,theirs,channel))
+        return cursor.lastrowid
+
+def manual_published(connect,guild_id,entry,message,attachment):
+    with closing(prepare_db(connect)) as conn, conn:
+        changed=conn.execute("UPDATE manual_scoreboards SET status='pending',message_id=?,attachment_id=? WHERE guild=? AND id=? AND status='publishing'",(message,attachment,guild_id,entry)).rowcount
+        if changed!=1:
+            raise ValueError("Submission reservation expired.")
+
+def manual_failed(connect,guild_id,entry):
+    with closing(prepare_db(connect)) as conn, conn:
+        conn.execute("UPDATE manual_scoreboards SET status='failed',reason='Evidence publication failed' WHERE guild=? AND id=? AND status='publishing'",(guild_id,entry))
+
+def manual_lookup(connect,guild_id,channel,message):
+    with closing(prepare_db(connect)) as conn:
+        return conn.execute("SELECT * FROM manual_scoreboards WHERE guild=? AND channel_id=? AND message_id=?",(guild_id,channel,message)).fetchone()
+
+def manual_review(connect,guild_id,channel,message,attachment,reviewer,approved,reason=None):
+    with closing(prepare_db(connect)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row=conn.execute("SELECT * FROM manual_scoreboards WHERE guild=? AND channel_id=? AND message_id=? AND attachment_id=?",(guild_id,channel,message,attachment)).fetchone()
+        if not row or row["status"]!="pending":
+            raise ValueError("This submission is no longer pending.")
+        now=int(time.time())
+        result=None
+        if approved:
+            result=conn.execute("INSERT INTO results(guild,team,opponent,our_score,their_score,map_name,creator,created) VALUES(?,?,?,?,?,?,?,?)",
+                                (guild_id,row["team"],row["opponent"],row["ours"],row["theirs"],row["map_name"],reviewer,now)).lastrowid
+        conn.execute("UPDATE manual_scoreboards SET status=?,reviewer=?,reviewed=?,reason=?,result_id=? WHERE id=?",
+                     ("approved" if approved else "rejected",reviewer,now,reason,result,row["id"]))
+        return conn.execute("SELECT * FROM manual_scoreboards WHERE id=?",(row["id"],)).fetchone()
 
 def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories):
     mentions=discord.AllowedMentions.none()
@@ -675,4 +738,226 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             except Exception as error:
                 log.exception("Historical R6 scoreboard import stopped after %s copies",copied)
                 await interaction.followup.send(f"Import stopped after {copied} successful copies ({type(error).__name__}). Originals unchanged. Re-run preview before retrying.",ephemeral=True,allowed_mentions=mentions)
+
+    # Free manual screenshot workflow. No calls to the recognition API.
+    manual_setup_lock=asyncio.Lock()
+    manual_views_registered=False
+    manual_title="📸 ORBITAL ESPORTS | Submit Scoreboard"
+    native_upload=hasattr(discord.ui,"FileUpload") and hasattr(discord.ui,"Label")
+
+    def manual_team(interaction):
+        if not in_guild(interaction):
+            return None
+        for team in team_categories:
+            ch=private_channel(interaction.guild,team,"match-results")
+            if ch and ch.id==interaction.channel_id:
+                return team
+        return None
+
+    def manual_embed(row):
+        status=row["status"]
+        color=0x2DA76C if status=="approved" else 0xD44E59 if status=="rejected" else 0xF0B232
+        label={"approved":"Approved","rejected":"Rejected","pending":"Awaiting captain review","publishing":"Awaiting captain review"}.get(status,status)
+        embed=discord.Embed(title=f"🏆 {row['team']} | Scoreboard #{row['id']} — {label}",
+            description=f"OEC **{row['ours']} – {row['theirs']}** {discord.utils.escape_markdown(row['opponent'])}",color=color)
+        embed.add_field(name="Map / series",value=discord.utils.escape_markdown(row["map_name"]),inline=False)
+        embed.add_field(name="Submitted by",value=f"<@{row['uploader']}>",inline=True)
+        if row["reviewer"]:
+            embed.add_field(name="Reviewed by",value=f"<@{row['reviewer']}>",inline=True)
+        if row["reason"]:
+            embed.add_field(name="Reason",value=discord.utils.escape_markdown(row["reason"]),inline=False)
+        if row["result_id"]:
+            embed.add_field(name="Official result",value=f"#{row['result_id']} • counted in team performance",inline=False)
+        embed.set_footer(text="Manual scoreboard • No AI • No individual player statistics")
+        return embed
+
+    async def manual_review_action(interaction,message_id,approved,reason=None):
+        team=manual_team(interaction)
+        if not team or not can_manage(interaction.user,team):
+            return await deny(interaction,"Only this division's captains and administrators may review.")
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        channel=private_channel(interaction.guild,team,"match-results")
+        row=manual_lookup(connect,guild_id,channel.id,message_id) if channel else None
+        if not row or row["team"]!=team or row["status"]!="pending":
+            return await interaction.followup.send("This submission is no longer pending.",ephemeral=True)
+        try:
+            message=await channel.fetch_message(message_id)
+            if message.author.id!=bot.user.id or not any(a.id==row["attachment_id"] for a in message.attachments):
+                return await interaction.followup.send("Original screenshot missing. No result recorded.",ephemeral=True)
+            if manual_team(interaction)!=team or not can_manage(interaction.user,team):
+                return await interaction.followup.send("Review access changed. No result recorded.",ephemeral=True)
+            updated=manual_review(connect,guild_id,channel.id,message_id,row["attachment_id"],interaction.user.id,approved,reason)
+        except (ValueError,sqlite3.Error,discord.HTTPException) as error:
+            log.exception("Manual scoreboard review failed")
+            return await interaction.followup.send(str(error) if isinstance(error,ValueError) else "Could not complete review. Check the result history before retrying.",ephemeral=True)
+        try:
+            await message.edit(embed=manual_embed(updated),view=None,allowed_mentions=mentions)
+        except discord.HTTPException:
+            return await interaction.followup.send("Review saved, but the post could not be refreshed. The database prevents duplicate approval.",ephemeral=True)
+        await interaction.followup.send(f"Approved official result #{updated['result_id']}." if approved else "Rejected. No result recorded. The player may submit a corrected scoreboard.",ephemeral=True)
+
+    class ManualRejectModal(discord.ui.Modal):
+        def __init__(self,message_id,owner):
+            super().__init__(title="Reject scoreboard",timeout=300)
+            self.message_id,self.owner=message_id,owner
+            self.reason=discord.ui.TextInput(label="Reason / correction needed",max_length=500)
+            self.add_item(self.reason)
+        async def on_submit(self,interaction):
+            if interaction.user.id!=self.owner or not self.reason.value.strip():
+                return await deny(interaction,"Enter a valid rejection reason.")
+            await manual_review_action(interaction,self.message_id,False,self.reason.value.strip())
+
+    class ManualReviewView(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+        @discord.ui.button(label="Approve Result",emoji="✅",style=discord.ButtonStyle.success,custom_id="oec:manual-score:approve")
+        async def approve_result(self,interaction:discord.Interaction,button:discord.ui.Button):
+            if not interaction.message:
+                return await deny(interaction,"Submission not found.")
+            await manual_review_action(interaction,interaction.message.id,True)
+        @discord.ui.button(label="Reject",emoji="❌",style=discord.ButtonStyle.danger,custom_id="oec:manual-score:reject")
+        async def reject_result(self,interaction:discord.Interaction,button:discord.ui.Button):
+            team=manual_team(interaction)
+            if not team or not can_manage(interaction.user,team) or not interaction.message:
+                return await deny(interaction,"Only this division's captains and administrators may review.")
+            row=manual_lookup(connect,guild_id,interaction.channel_id,interaction.message.id)
+            if not row or row["team"]!=team or row["status"]!="pending":
+                return await deny(interaction,"This submission is no longer pending.")
+            await interaction.response.send_modal(ManualRejectModal(interaction.message.id,interaction.user.id))
+
+    class ManualSubmitModal(discord.ui.Modal):
+        def __init__(self,team,owner):
+            super().__init__(title=f"{team} | Submit match scoreboard",timeout=300)
+            self.team,self.owner=team,owner
+            self.submitted=False
+            self.opponent=discord.ui.TextInput(label="Opponent",max_length=100)
+            self.map_name=discord.ui.TextInput(label="Map or series",max_length=100)
+            self.ours=discord.ui.TextInput(label="OEC score",max_length=3,placeholder="e.g. 7")
+            self.theirs=discord.ui.TextInput(label="Opponent score",max_length=3,placeholder="e.g. 4")
+            for item,label in ((self.opponent,"Opponent"),(self.map_name,"Map or series"),(self.ours,"OEC score"),(self.theirs,"Opponent score")):
+                self.add_item(discord.ui.Label(text=label,component=item) if native_upload else item)
+            if native_upload:
+                self.screenshot=discord.ui.FileUpload(min_values=1,max_values=1,required=True)
+                self.add_item(discord.ui.Label(text="Final scoreboard screenshot",component=self.screenshot,description="PNG, JPG or WebP, max 5 MB."))
+            else:
+                self.screenshot=discord.ui.TextInput(label="Your scoreboard message link",max_length=200,placeholder="First post screenshot in this channel")
+                self.add_item(self.screenshot)
+        async def on_submit(self,interaction):
+            team=manual_team(interaction)
+            if team!=self.team or interaction.user.id!=self.owner or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
+                return await deny(interaction,"Only this division's roster or administrators can submit.")
+            opponent,map_name=self.opponent.value.strip(),self.map_name.value.strip()
+            try:
+                ours,theirs=int(self.ours.value),int(self.theirs.value)
+                if not opponent or not map_name or not 0<=ours<=999 or not 0<=theirs<=999:
+                    raise ValueError()
+            except ValueError:
+                return await deny(interaction,"Enter opponent, map, and whole-number scores from 0 to 999.")
+            if self.submitted:
+                return await deny(interaction,"This form was already submitted.")
+            self.submitted=True
+            await interaction.response.defer(ephemeral=True,thinking=True)
+            channel=private_channel(interaction.guild,team,"match-results")
+            entry=None
+            message=None
+            if not channel or not channel.permissions_for(interaction.guild.me).attach_files:
+                return await interaction.followup.send("Private results channel unavailable or missing Attach Files permission.",ephemeral=True)
+            try:
+                if native_upload:
+                    values=self.screenshot.values
+                    if len(values)!=1:
+                        raise ValueError("Attach exactly one scoreboard.")
+                    attachment=values[0]
+                else:
+                    match=re.fullmatch(r"https://(?:discord\.com|discordapp\.com)/channels/(\d+)/(\d+)/(\d+)",self.screenshot.value.strip())
+                    if not match or int(match[1])!=guild_id or int(match[2])!=channel.id:
+                        raise ValueError("Paste the message link from a screenshot you posted in this results channel.")
+                    source=await channel.fetch_message(int(match[3]))
+                    if source.author.id!=interaction.user.id or len(source.attachments)!=1:
+                        raise ValueError("Choose your own message with exactly one screenshot.")
+                    attachment=source.attachments[0]
+                if attachment.size>MAX_IMAGE:
+                    raise ValueError("Screenshot must be 5 MB or smaller.")
+                data=await attachment.read()
+                _,ext=image_type(data)
+                if manual_team(interaction)!=team or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
+                    raise ValueError("Team access changed. Nothing submitted.")
+                entry=manual_reserve(connect,guild_id,team,interaction.user.id,hashlib.sha256(data).hexdigest(),int(time.time()),opponent,map_name,ours,theirs,channel.id)
+                draft={"id":entry,"team":team,"status":"pending","opponent":opponent,"map_name":map_name,"ours":ours,"theirs":theirs,"uploader":interaction.user.id,"reviewer":None,"reason":None,"result_id":None}
+                message=await channel.send(embed=manual_embed(draft),file=discord.File(BytesIO(data),filename=f"manual-scoreboard-{entry}{ext}"),view=ManualReviewView(),allowed_mentions=mentions)
+                manual_published(connect,guild_id,entry,message.id,message.attachments[0].id)
+            except (ValueError,sqlite3.Error,discord.HTTPException,IndexError) as error:
+                if entry is not None:
+                    manual_failed(connect,guild_id,entry)
+                log.warning("Manual scoreboard submission stopped: %s",type(error).__name__)
+                return await interaction.followup.send(str(error) if isinstance(error,ValueError) else "Could not retain the submission. No result recorded; try again.",ephemeral=True)
+            await interaction.followup.send(f"Submitted scoreboard #{entry} for captain review. [View submission]({message.jump_url}). No AI used.",ephemeral=True,allowed_mentions=mentions)
+
+    class ManualSubmissionPanel(discord.ui.View):
+        def __init__(self):
+            super().__init__(timeout=None)
+        @discord.ui.button(label="Submit Scoreboard",emoji="📸",style=discord.ButtonStyle.primary,custom_id="oec:manual-score:submit")
+        async def submit(self,interaction:discord.Interaction,button:discord.ui.Button):
+            team=manual_team(interaction)
+            if not team or not (on_roster(interaction.user,team) or interaction.permissions.administrator):
+                return await deny(interaction,"Only this division's roster or administrators can submit.")
+            await interaction.response.send_modal(ManualSubmitModal(team,interaction.user.id))
+
+    @bot.listen("on_ready")
+    async def manual_scoreboards_ready():
+        nonlocal manual_views_registered
+        if not manual_views_registered:
+            bot.add_view(ManualSubmissionPanel())
+            bot.add_view(ManualReviewView())
+            manual_views_registered=True
+        log.info("Manual scoreboard submission ready (native upload: %s)",native_upload)
+
+    @bot.tree.command(name="setup_manual_scoreboards",description="Post or refresh free scoreboard submission panels in both private divisions")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_manual_scoreboards(interaction:discord.Interaction):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can set up these panels.")
+        await interaction.response.defer(ephemeral=True)
+        async with manual_setup_lock:
+            guild=interaction.guild
+            channels={team:private_channel(guild,team,"match-results") for team in team_categories}
+            if any(ch is None or not ch.permissions_for(guild.me).read_message_history or not ch.permissions_for(guild.me).attach_files for ch in channels.values()):
+                return await interaction.followup.send("Both match-results channels must be private and allow bot history and file uploads. Nothing posted.",ephemeral=True)
+            results=[]
+            try:
+                for team,ch in channels.items():
+                    title=f"{manual_title} | {team}"
+                    instructions="Click Submit Scoreboard, attach your final scoreboard and enter opponent, map and final scores." if native_upload else "Post one scoreboard screenshot here, copy its message link, then click Submit Scoreboard and enter match details and the link."
+                    embed=discord.Embed(title=title,description=instructions+"\n\nA captain or administrator checks the image before approving or rejecting. Approved scores count in Match History and Performance. Rejected submissions can be corrected and resubmitted.",color=colors[team])
+                    embed.set_footer(text="Free manual submission • No AI • Player K/D/A is not extracted")
+                    old=None
+                    with closing(prepare_db(connect)) as conn:
+                        saved=conn.execute("SELECT message FROM manual_scoreboard_panels WHERE guild=? AND channel=?",(guild_id,ch.id)).fetchone()
+                    if saved:
+                        try:
+                            candidate=await ch.fetch_message(saved["message"])
+                            if candidate.author.id==bot.user.id and any(e.title==title for e in candidate.embeds):
+                                old=candidate
+                        except discord.NotFound:
+                            pass
+                    if old is None:
+                        async for candidate in ch.history(limit=200):
+                            if candidate.author.id==bot.user.id and any(e.title==title for e in candidate.embeds):
+                                old=candidate
+                                break
+                    if private_channel(guild,team,"match-results")!=ch:
+                        raise ValueError("Division access changed.")
+                    message=await old.edit(embed=embed,view=ManualSubmissionPanel(),allowed_mentions=mentions) if old else await ch.send(embed=embed,view=ManualSubmissionPanel(),allowed_mentions=mentions)
+                    with closing(prepare_db(connect)) as conn,conn:
+                        conn.execute("INSERT OR REPLACE INTO manual_scoreboard_panels VALUES(?,?,?)",(guild_id,ch.id,message.id))
+                    try:
+                        if not message.pinned:
+                            await message.pin(reason="OEC manual scoreboard submission")
+                        results.append(f"{team}: {ch.mention}")
+                    except discord.HTTPException:
+                        results.append(f"{team}: {ch.mention} (pin unavailable)")
+            except (ValueError,discord.HTTPException,sqlite3.Error):
+                log.exception("Manual scoreboard panel setup stopped")
+                return await interaction.followup.send("Setup stopped; rerun to retry. "+", ".join(results),ephemeral=True)
+            await interaction.followup.send("Free scoreboard panels ready:\n"+"\n".join(results),ephemeral=True,allowed_mentions=mentions)
 
