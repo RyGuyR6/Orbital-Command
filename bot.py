@@ -738,22 +738,26 @@ OEC_ROLE_ORDER = (
 )
 
 
-async def oec_role_order_plan(interaction):
+async def oec_role_order_plan(interaction, roles=None):
     guild = interaction.guild
     if guild is None or guild.id != 1067377543629508618 or not interaction.permissions.administrator:
         raise ValueError("Only OEC administrators can preview role ordering.")
-    roles = sorted(await guild.fetch_roles(), reverse=True)
+    roles = sorted(await guild.fetch_roles() if roles is None else roles, reverse=True)
     by_name = {}
     for role in roles:
         by_name.setdefault(role.name, []).append(role)
+    # Legacy roles may have been deliberately retired. Missing optional roles are
+    # never recreated, while duplicate names still stop the plan.
+    optional = {"Bots", "Owner"}
     for name in (*OEC_ROLE_ORDER, "Owner", "Orbital Command"):
-        if len(by_name.get(name, [])) != 1:
-            raise ValueError(f"Expected exactly one {name} role. No changes made.")
+        count = len(by_name.get(name, []))
+        if count != 1 and not (name in optional and count == 0):
+            raise ValueError(f"Expected one {name} role; found {count}. No changes made.")
     top = by_name["Orbital Command"][0]
-    legacy = by_name["Owner"][0]
-    if guild.me is None or not guild.me.guild_permissions.manage_roles or guild.me.top_role.id != top.id or not legacy > top:
-        raise ValueError("Orbital Command must have Manage Roles, below Owner and above all roles to reorder.")
-    selected = [by_name[name][0] for name in OEC_ROLE_ORDER]
+    legacy = by_name.get("Owner", [None])[0]
+    if guild.me is None or not guild.me.guild_permissions.manage_roles or guild.me.top_role.id != top.id or (legacy is not None and not legacy > top):
+        raise ValueError("Orbital Command must have Manage Roles, below legacy Owner if present and above all roles to reorder.")
+    selected = [by_name[name][0] for name in OEC_ROLE_ORDER if name in by_name]
     if any(role.managed or role.is_default() or role >= top for role in selected):
         raise ValueError("A planned role is managed or above Orbital Command. No changes made.")
     selected_ids = {role.id for role in selected}
@@ -827,22 +831,51 @@ class OECOrderConfirmation(discord.ui.View):
 @bot.tree.command(name="reorder_oec_roles", description="Preview and confirm the recommended OEC role hierarchy")
 @app_commands.default_permissions(administrator=True)
 async def reorder_oec_roles(interaction: discord.Interaction):
+    from io import BytesIO
+    guild=interaction.guild
+    if guild is None or guild.id!=1067377543629508618 or not interaction.permissions.administrator:
+        return await interaction.response.send_message("Only OEC administrators can review the role hierarchy.",ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     try:
-        roles, proposed, selected, changes, signature = await oec_role_order_plan(interaction)
+        roles=sorted(await guild.fetch_roles(),reverse=True)
+        if not roles or len({r.id for r in roles})!=len(roles) or not any(r.id==guild.id for r in roles):
+            raise ValueError("Discord returned an incomplete role inventory.")
+    except (discord.HTTPException,ValueError) as error:
+        return await interaction.followup.send(f"Live role inventory unavailable: {error}. No changes made.",ephemeral=True)
+    # Report the real current order regardless of whether it is safe to reorder.
+    report=["OEC ROLE HIERARCHY — PRIVATE READ ONLY","Current order (highest to lowest):"]
+    bot_top=next((r for r in roles if guild.me and r.id==guild.me.top_role.id),None)
+    for i,r in enumerate(roles,1):
+        flags=[]
+        if r.permissions.administrator: flags.append("Administrator")
+        if r.permissions.manage_roles: flags.append("Manage Roles")
+        if r.managed: flags.append("managed integration")
+        if r.is_default(): flags.append("default")
+        elif bot_top and r.id==bot_top.id: flags.append("bot top role")
+        elif bot_top and r>bot_top: flags.append("above bot")
+        report.append(f"{i}. {r.name} (position {r.position}, ID {r.id})"+(" ["+", ".join(flags)+"]" if flags else ""))
+    absent=[n for n in ("Owner","Bots") if not any(r.name==n for r in roles)]
+    if absent:
+        report.extend(["","Optional legacy roles not present: "+", ".join(absent)+". They will not be created."])
+    view=None
+    try:
+        _,proposed,selected,changes,signature=await oec_role_order_plan(interaction,roles)
+        if changes:
+            report.extend(["","Proposed order (preview only):",*(f"{i}. {r.name}" for i,r in enumerate(proposed,1))])
+            result=f"Current hierarchy checked. {len(changes)} role positions would change. No changes made."
+            view=OECOrderConfirmation(interaction.user.id,signature)
+        else:
+            result="Current hierarchy checked. The editable OEC roles are already in the recommended order."
     except ValueError as error:
-        return await interaction.followup.send(str(error), ephemeral=True)
+        result="Current hierarchy checked; automatic reordering blocked. "+str(error)
+        report.extend(["","REORDER CHECK: "+str(error)])
     except discord.HTTPException:
-        return await interaction.followup.send("Discord role inventory unavailable. No changes made.", ephemeral=True)
-    if not changes:
-        return await interaction.followup.send("The editable OEC roles are already in the recommended order.", ephemeral=True)
-    lines = [f"{i}. {discord.utils.escape_markdown(role.name)}" for i, role in enumerate(proposed, 1)]
+        result="Current hierarchy checked; reorder preview unavailable. No changes made."
+    report.extend(["","Administrator grants and Manage Roles flags are server-level only. Use /final_permissions_audit for effective channel permissions."])
     await interaction.followup.send(
-        "**Proposed role hierarchy (top to bottom)**\n" + "\n".join(lines)
-        + "\n\nOnly role positions change. Managed integrations and protected roles are not explicitly moved. "
-        "The server owner or an administrator above every planned role must confirm.",
-        view=OECOrderConfirmation(interaction.user.id, signature), ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none(),
+        result+"\nSee the attached live role hierarchy. No roles were created or edited.",
+        file=discord.File(BytesIO("\n".join(report).encode("utf-8")),filename="oec-role-hierarchy.txt"),
+        view=view,ephemeral=True,allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
