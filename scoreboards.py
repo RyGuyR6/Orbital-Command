@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 
 log = logging.getLogger("orbital-command.scoreboards")
-TEAM = Literal["R6", "CS2"]
+TEAM = Literal["CS2"]
 SIDE = Literal["A", "B"]
 MODE = Literal["off", "manual", "auto"]
 METRICS = ("kills", "deaths", "assists", "score", "adr")
@@ -422,6 +422,8 @@ def verify_player_stats(connect,guild,result_id,expected,reviewer,fingerprint):
         conn.execute("INSERT OR REPLACE INTO r6_scoreboard_verification VALUES(?,?,?,?,?,?)",(guild,result_id,reviewer,int(time.time()),expected,actual))
 
 def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories,open_r6_entry=None):
+    # R6 uses its external statistics system; keep CS2 recognition and manual tracking only.
+    team_categories={team:name for team,name in team_categories.items() if team=="CS2"}
     mentions=discord.AllowedMentions.none()
     colors={"R6":0xE84B55,"CS2":0x4389EA}
     gate=asyncio.Semaphore(2)
@@ -463,6 +465,8 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
 
     async def process(team,uploader,attachment,channel,message=None):
         nonlocal operations
+        if team!="CS2":
+            return "R6 statistics are tracked externally.",None
         auto_source=message is not None
         if operations>=5:
             return "Recognition is busy; please try again shortly.",None
@@ -519,15 +523,15 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         if mode=="auto":
             channels=[private_channel(interaction.guild,team,"match-results") for team in team_categories]
             if not all(channels):
-                return await deny(interaction,"Both teams need private writable match-results channels before automatic scanning can be enabled.")
+                return await deny(interaction,"CS2 needs a private writable match-results channel before automatic scanning can be enabled.")
             await interaction.response.defer(ephemeral=True)
             try:
                 for channel in channels:
                     await channel.send("📸 **Scoreboard recognition notice:** eligible single-image posts in this channel are sent to OpenAI for scoreboard transcription. Crop unrelated private information before posting. Captains review all drafts before stats become official. Use /post_scoreboard_help for the guide.",allowed_mentions=mentions)
             except discord.HTTPException:
-                return await interaction.followup.send("Could not notify both teams. Automatic mode was not changed.",ephemeral=True)
+                return await interaction.followup.send("Could not notify CS2. Automatic mode was not changed.",ephemeral=True)
             configure(connect,guild_id,mode)
-            return await interaction.followup.send("Automatic recognition enabled; both teams were notified. Scans use OpenAI API billing and are capped at 20 per rolling 24 hours.",ephemeral=True)
+            return await interaction.followup.send("Automatic recognition enabled; CS2 was notified. Scans use OpenAI API billing and are capped at 20 per rolling 24 hours.",ephemeral=True)
         configure(connect,guild_id,mode)
         message={"off":"Recognition disabled. Existing results and drafts remain.",
                  "manual":"Manual recognition enabled. /scoreboard_scan sends the uploaded image to OpenAI for analysis. Billing applies.",
@@ -578,7 +582,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             await deny(interaction,"OEC only.")
             return None
         row=fetch_draft(connect,guild_id,draft_id)
-        if not row or not can_manage(interaction.user,row["team"]):
+        if not row or row["team"]!="CS2" or not can_manage(interaction.user,row["team"]):
             await deny(interaction,"Draft not available to you.")
             return None
         return row
@@ -727,7 +731,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             return await deny(interaction,"Orbital Command needs View Channel, Send Messages and Embed Links in the selected channel.")
         embed=discord.Embed(
             title="🛰️ INCOMING TRANSMISSION | AI Scoreboard Tracker",
-            description="**COMING SOON — PENDING OWNER APPROVAL**\nA new competitive feature is ready for the R6 and CS2 divisions, but recognition is currently disabled pending approval of its monthly operating cost.",
+            description="**COMING SOON — PENDING OWNER APPROVAL**\nA new competitive feature is ready for the CS2 division, but recognition is currently disabled pending approval of its monthly operating cost.",
             color=0x4389EA,
         )
         embed.add_field(name="📸 What it will do",value="• Read end-of-game scoreboard screenshots\n• Extract match scores and visible player statistics\n• Track performance over time\n• Require captain verification before anything is recorded as official",inline=False)
@@ -1179,7 +1183,6 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 return await deny(interaction,"Recorded R6 result not available.")
             await interaction.response.edit_message(embed=manual_embed(row),view=R6ApprovedStatsView(),allowed_mentions=mentions)
 
-    @bot.listen("on_r6_player_stats_saved")
     async def update_scoreboard_status(saved_guild,result_id):
         if saved_guild!=guild_id:
             return
@@ -1190,7 +1193,6 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             except Exception:
                 log.exception("Could not refresh scoreboard player stats status")
 
-    @bot.listen("on_message")
     async def r6_scoreboard_prompt(message):
         if not message.guild or message.guild.id!=guild_id or message.author.bot or message.webhook_id or not isinstance(message.author,discord.Member) or not isinstance(message.channel,discord.TextChannel) or not message.attachments:
             return
@@ -1334,16 +1336,11 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
         if not manual_views_registered:
             bot.add_view(ManualSubmissionPanel())
             bot.add_view(ManualReviewView())
-            bot.add_view(RawScoreboardView())
-            bot.add_view(LegacyR6StatsView())
             manual_views_registered=True
         log.info("Manual scoreboard submission and R6 screenshot prompts ready (native upload: %s)",native_upload)
-        guild=bot.get_guild(guild_id)
-        if guild and not history_refresh_started:
-            history_refresh_started=True
-            asyncio.create_task(run_history_refresh(guild))
+        # R6 automatic history refresh intentionally retired.
 
-    @bot.tree.command(name="setup_manual_scoreboards",description="Post or refresh free scoreboard submission panels in both private divisions")
+    @bot.tree.command(name="setup_manual_scoreboards",description="Post or refresh the free CS2 scoreboard submission panel")
     @app_commands.default_permissions(administrator=True)
     async def setup_manual_scoreboards(interaction:discord.Interaction):
         if not in_guild(interaction) or not interaction.permissions.administrator:
@@ -1353,7 +1350,7 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
             guild=interaction.guild
             channels={team:private_channel(guild,team,"match-results") for team in team_categories}
             if any(ch is None or not ch.permissions_for(guild.me).read_message_history or not ch.permissions_for(guild.me).attach_files for ch in channels.values()):
-                return await interaction.followup.send("Both match-results channels must be private and allow bot history and file uploads. Nothing posted.",ephemeral=True)
+                return await interaction.followup.send("CS2 match-results must be private and allow bot history and file uploads. Nothing posted.",ephemeral=True)
             results=[]
             try:
                 for team,ch in channels.items():
@@ -1393,4 +1390,5 @@ def register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_rost
                 log.exception("Manual scoreboard panel setup stopped")
                 return await interaction.followup.send("Setup stopped; rerun to retry. "+", ".join(results),ephemeral=True)
             await interaction.followup.send("Free scoreboard panels ready:\n"+"\n".join(results),ephemeral=True,allowed_mentions=mentions)
+
 

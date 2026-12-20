@@ -479,8 +479,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 await interaction.response.send_message("Scheduling failed. Try /scrim_schedule or ask an administrator.",ephemeral=True)
 
     class SchedulePanel(discord.ui.View):
-        def __init__(self):
+        def __init__(self,team=None):
             super().__init__(timeout=None)
+            if team=="R6":
+                self.remove_item(self.results)
 
         async def open_form(self,interaction,kind):
             team=panel_team(interaction)
@@ -568,9 +570,9 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 except discord.HTTPException:
                     pass
             if existing:
-                await existing.edit(embed=embed,view=SchedulePanel(),allowed_mentions=mentions)
+                await existing.edit(embed=embed,view=SchedulePanel(team),allowed_mentions=mentions)
             else:
-                await channel.send(embed=embed,view=SchedulePanel(),allowed_mentions=mentions)
+                await channel.send(embed=embed,view=SchedulePanel(team),allowed_mentions=mentions)
         except discord.HTTPException as error:
             return await interaction.followup.send(f"Could not publish the guide (Discord code {error.code}).",ephemeral=True)
         await interaction.followup.send(f"{team} scheduling panel ready in {channel.mention}.",ephemeral=True,allowed_mentions=mentions)
@@ -735,7 +737,10 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         def __init__(self,team,owner,event):
             super().__init__(timeout=300)
             self.team,self.owner,self.event_id=team,owner,event["id"]
-            self.record.disabled=event["starts"]>int(time.time())
+            if team=="R6":
+                self.remove_item(self.record)
+            else:
+                self.record.disabled=event["starts"]>int(time.time())
 
         async def interaction_check(self,interaction):
             return await operations_access(interaction,self.team,self.owner,manage=True)
@@ -1211,6 +1216,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
     async def match_result(interaction: discord.Interaction, team: TEAM, opponent: str,
                            our_score: app_commands.Range[int,0,999], their_score: app_commands.Range[int,0,999],
                            map_name: str = "Series", event_id: int = None):
+        if team=="R6":
+            return await deny(interaction,"R6 match statistics are tracked externally.")
         if not await access(interaction,team,manage=True):
             return
         opponent, map_name = opponent.strip(), map_name.strip()
@@ -1238,6 +1245,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
 
     @bot.tree.command(name="match_history", description="View the latest recorded results and overall record")
     async def match_history(interaction: discord.Interaction, team: TEAM):
+        if team=="R6":
+            return await deny(interaction,"R6 match statistics are tracked externally.")
         if not await access(interaction,team):
             return
         rows = read("SELECT * FROM results WHERE guild=? AND team=? ORDER BY id DESC LIMIT 15",(guild_id,team))
@@ -1463,10 +1472,12 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         title=(f"🛰️ ORBITAL ESPORTS | {team} Scheduling" if logical=="scrim-scheduling" else
                f"📸 ORBITAL ESPORTS | {team} Results" if logical=="match-results" else
                f"🛰️ {team} DIVISION | {heading}")
+        if team=="R6" and logical=="match-results":
+            body="Share scoreboard screenshots or match recaps here if useful. The R6 team uses its external stat tracker; Orbital Command no longer records or processes R6 stats."
         embed=discord.Embed(title=title,description=body,color=colors[team])
         if logical=="scrim-scheduling":
-            embed.add_field(name="Mission controls",value="Schedule Scrim • Schedule Match • Upcoming Events • Team Roster • Results. Start example: `2027-01-15 19:00` Central. Events display in your local time.",inline=False)
-        elif logical=="match-results":
+            embed.add_field(name="Mission controls",value="Schedule Scrim • Schedule Match • Upcoming Events • Team Roster"+(" • Results" if team!="R6" else "")+". Start example: `2027-01-15 19:00` Central. Events display in your local time.",inline=False)
+        elif logical=="match-results" and team!="R6":
             embed.add_field(name="Scoreboard submission",value="Post one PNG/JPEG/WebP screenshot with the full scoreboard visible. Crop unrelated private information. A captain must verify the result before it is official.",inline=False)
         if logical in ("team-chat","team-updates","scrim-central","strategy-room","vod-review","Team Comms","Practice Room"):
             links=" · ".join(channels[k].mention for k in ("scrim-scheduling","team-roster","match-results"))
@@ -1475,7 +1486,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         return embed
 
     async def upsert_division_guide(guild,team,logical,channel,embed):
-        view=SchedulePanel() if logical=="scrim-scheduling" else DivisionRosterView() if logical=="team-roster" else DivisionResultsView() if logical=="match-results" else WeeklyAvailabilityPanel() if logical=="weekly-availability" else None
+        view=SchedulePanel(team) if logical=="scrim-scheduling" else DivisionRosterView() if logical=="team-roster" else DivisionResultsView() if logical=="match-results" and team!="R6" else WeeklyAvailabilityPanel() if logical=="weekly-availability" else None
         rows=read("SELECT message FROM division_guides WHERE guild=? AND channel=?",(guild.id,channel.id))
         existing=None
         if rows:
@@ -1494,7 +1505,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             if view is not None:
                 message=await existing.edit(embed=embed,view=view,allowed_mentions=mentions)
             else:
-                message=await existing.edit(embed=embed,allowed_mentions=mentions)
+                message=await existing.edit(embed=embed,view=None,allowed_mentions=mentions)
         else:
             message=await channel.send(embed=embed,view=view,allowed_mentions=mentions)
         write("INSERT OR REPLACE INTO division_guides VALUES(?,?,?)",(guild.id,channel.id,message.id))
@@ -1755,6 +1766,8 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
             team=division_panel_team(interaction,"match-results")
             if not team:
                 return await deny(interaction,"Only authorized members can open this division's performance dashboard.")
+            if team=="R6":
+                return await deny(interaction,"R6 performance is tracked externally.")
             await interaction.response.defer(ephemeral=True)
             try:
                 embed=performance_embed(interaction.guild,team)
@@ -1765,7 +1778,7 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
                 return await interaction.followup.send("Team access changed; report not sent.",ephemeral=True)
             await interaction.followup.send(embed=embed,view=PerformanceDetail(team,interaction.user.id),ephemeral=True,allowed_mentions=mentions)
 
-    @bot.tree.command(name="setup_performance_dashboard",description="Post or refresh private competitive performance panels for both divisions")
+    @bot.tree.command(name="setup_performance_dashboard",description="Post or refresh the private CS2 performance panel")
     @app_commands.default_permissions(administrator=True)
     async def setup_performance_dashboard(interaction:discord.Interaction):
         if not in_guild(interaction) or not interaction.permissions.administrator:
@@ -1773,9 +1786,9 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         await interaction.response.defer(ephemeral=True)
         guild=interaction.guild
         async with performance_lock:
-            channels={team:private_channel(guild,team,"match-results") for team in team_categories}
+            channels={"CS2":private_channel(guild,"CS2","match-results")}
             if any(ch is None or not ch.permissions_for(guild.me).read_message_history for ch in channels.values()):
-                return await interaction.followup.send("Both match-results channels must be verified private with bot history access. No panels posted.",ephemeral=True)
+                return await interaction.followup.send("CS2 match-results must be verified private with bot history access. No panels posted.",ephemeral=True)
             results=[]
             try:
                 write("""CREATE TABLE IF NOT EXISTS performance_panels(guild INTEGER NOT NULL,channel INTEGER NOT NULL,message INTEGER NOT NULL,PRIMARY KEY(guild,channel))""")
@@ -1878,7 +1891,121 @@ def register_competitive(bot, guild_id, team_categories, category_key, channel_k
         if not attendance_refresh.is_running():
             attendance_refresh.start()
 
-    from r6_performance import register_r6_performance
-    open_r6_entry=register_r6_performance(bot,guild_id,connect,in_guild,can_view,can_manage,on_roster,private_channel,unique_role)
+    # R6 uses its external tracker; preserve database but do not register R6 tracking jobs or controls.
     from scoreboards import register_scoreboards
-    register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories,open_r6_entry)
+    register_scoreboards(bot,guild_id,connect,in_guild,access,can_manage,on_roster,private_channel,category_key,channel_key,team_categories,None)
+    for retired in ("import_r6_scoreboards","backfill_r6_scoreboard_prompts"):
+        bot.tree.remove_command(retired)
+
+    r6_retirement_running=False
+    r6_retirement_lock=asyncio.Lock()
+
+    async def retire_r6_tracking(guild):
+        async with r6_retirement_lock:
+            channel=private_channel(guild,"R6","match-results")
+            if not channel or not channel.permissions_for(guild.me).read_message_history:
+                raise ValueError("Private R6 match-results not available; no screenshot messages changed.")
+            from scoreboards import prepare_db
+            with closing(prepare_db(connect)) as conn:
+                prompt_ids={r[0] for r in conn.execute("SELECT prompt_message FROM r6_scoreboard_prompts WHERE guild=? AND channel=? AND prompt_message IS NOT NULL",(guild_id,channel.id))}
+                manual_ids={r[0] for r in conn.execute("SELECT message_id FROM manual_scoreboards WHERE guild=? AND team='R6' AND channel_id=? AND message_id IS NOT NULL",(guild_id,channel.id))}
+                tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                dashboard_row=conn.execute("SELECT channel,message FROM r6_stats_dashboard WHERE guild=?",(guild_id,)).fetchone() if "r6_stats_dashboard" in tables else None
+            # Only remove the tracked dashboard channel if it contains nothing but our own
+            # generated stats embeds; otherwise hide the retired channel, preserving its content.
+            stats_status="not present"
+            if dashboard_row:
+                try:
+                    stats=await guild.fetch_channel(dashboard_row["channel"])
+                except discord.NotFound:
+                    stats=None
+                if stats is not None:
+                    if not isinstance(stats,discord.TextChannel) or stats.category_id!=channel.category_id or stats.name not in ("stats","r6-stats-retired"):
+                        raise ValueError("Tracked stats channel identities changed; review manually.")
+                    safe=True
+                    async for msg in stats.history(limit=None):
+                        if msg.author.id!=bot.user.id or msg.attachments or not msg.embeds or any(e.title not in ("📊 R6 | Team Stats","🎮 R6 | Player Stats") for e in msg.embeds):
+                            safe=False
+                            break
+                    if safe:
+                        await stats.delete(reason="OEC R6 external stat tracker; retired bot-only stats channel")
+                        stats_status="removed"
+                    elif stats.name!="r6-stats-retired":
+                        role=unique_role(guild,"R6 Team")
+                        if not role:
+                            raise ValueError("Cannot verify R6 role for privacy-preserving retirement.")
+                        ow=stats.overwrites_for(role)
+                        ow.view_channel=False
+                        await stats.set_permissions(role,overwrite=ow,reason="Retire R6 stats while preserving non-dashboard messages")
+                        await stats.edit(name="r6-stats-retired",reason="Preserve existing non-dashboard content")
+                        stats_status="hidden; content preserved"
+            removed=edited=0
+            known_titles={"📈 ORBITAL ESPORTS | R6 Player Performance","📸 ORBITAL ESPORTS | Submit Scoreboard | R6",
+                          "📊 ORBITAL ESPORTS | Competitive Performance | R6"}
+            async for msg in channel.history(limit=None):
+                if msg.author.id!=bot.user.id:
+                    continue
+                ids={getattr(b,"custom_id","") or "" for row in msg.components for b in row.children}
+                tracking=msg.id in prompt_ids|manual_ids or any(x.startswith(("oec:r6score:","oec:r6perf:","oec:manual-score:","oec:performance:")) for x in ids) or any(e.title in known_titles for e in msg.embeds)
+                if tracking:
+                    if private_channel(guild,"R6","match-results")!=channel:
+                        raise ValueError("R6 privacy changed; stopped retirement.")
+                    if msg.attachments:
+                        await msg.edit(content="Historical scoreboard evidence — R6 statistics are now tracked externally.",embeds=[],view=None,allowed_mentions=mentions)
+                        edited+=1
+                    else:
+                        await msg.delete()
+                        removed+=1
+                    continue
+                guide=any(e.title=="📸 ORBITAL ESPORTS | R6 Results" for e in msg.embeds)
+                if guide or "oec:division:results" in ids:
+                    embed=discord.Embed(title="📸 ORBITAL ESPORTS | R6 Results",description="Share scoreboard screenshots or match recaps here if useful. R6 statistics are handled by the team's external tracker. Orbital Command does not collect R6 scores or KDA.",color=colors["R6"])
+                    await msg.edit(embed=embed,view=None,allowed_mentions=mentions)
+                    edited+=1
+            schedule=private_channel(guild,"R6","scrim-scheduling")
+            if schedule:
+                async for msg in schedule.history(limit=200):
+                    if msg.author.id!=bot.user.id:
+                        continue
+                    ids={getattr(b,"custom_id","") or "" for row in msg.components for b in row.children}
+                    if "oec:schedule:results" in ids:
+                        embeds=[discord.Embed.from_dict(e.to_dict()) for e in msg.embeds]
+                        for e in embeds:
+                            for i,f in enumerate(e.fields):
+                                if f.name=="Mission controls":
+                                    e.set_field_at(i,name=f.name,value="Schedule Scrim • Schedule Match • Upcoming Events • Team Roster. R6 stats are tracked externally.",inline=f.inline)
+                        await msg.edit(embeds=embeds,view=SchedulePanel("R6"),allowed_mentions=mentions)
+            log.info("R6 tracking retired: stats channel %s, %s bot-only tracking replies removed, %s evidence/guides updated; database preserved",stats_status,removed,edited)
+            return stats_status,removed,edited
+
+    @bot.listen("on_ready")
+    async def retire_r6_once():
+        nonlocal r6_retirement_running
+        if r6_retirement_running:
+            return
+        r6_retirement_running=True
+        guild=bot.get_guild(guild_id)
+        if not guild:
+            return
+        marker=db_path().parent/"r6-external-stats-retired"
+        if marker.exists():
+            return
+        try:
+            await retire_r6_tracking(guild)
+            marker.write_text("Retired by OEC request; historical result data preserved.",encoding="utf-8")
+        except (discord.HTTPException,ValueError,sqlite3.Error,OSError):
+            log.exception("R6 stats retirement incomplete; existing screenshots and database preserved")
+
+    @bot.tree.command(name="retire_r6_tracking",description="Retry removing retired R6 stat controls without deleting scoreboard screenshots")
+    @app_commands.default_permissions(administrator=True)
+    async def retire_r6_command(interaction:discord.Interaction):
+        if not in_guild(interaction) or not interaction.permissions.administrator:
+            return await deny(interaction,"Only OEC administrators can retire tracking.")
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        try:
+            status,removed,edited=await retire_r6_tracking(interaction.guild)
+            (db_path().parent/"r6-external-stats-retired").write_text("Retired by OEC request.",encoding="utf-8")
+            await interaction.followup.send(f"R6 tracking retired: stats channel {status}; {removed} bot-only replies removed; {edited} evidence/guides updated. Original screenshots and saved data preserved.",ephemeral=True)
+        except (discord.HTTPException,ValueError,sqlite3.Error,OSError):
+            log.exception("R6 tracking retirement retry failed")
+            await interaction.followup.send("Retirement incomplete. Original screenshots and saved data were not deleted.",ephemeral=True)
