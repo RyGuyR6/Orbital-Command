@@ -35,6 +35,7 @@ CATEGORY_THEME = {
     "OEC SUPPORT ARCHIVE": "📁・SUPPORT ARCHIVE",
 }
 CHANNEL_THEME = {
+    "notes": "📝・notes",
     "pz-server-info": "📡・pz-server-info",
     "pz-chat": "💬・pz-chat",
     "pz-looking-for-group": "🧭・pz-looking-for-group",
@@ -1486,6 +1487,7 @@ async def orbital_theme(interaction: discord.Interaction, apply: bool = False, t
     specs_by_category[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
     for label, category_name in TEAM_CATEGORIES.items():
         specs_by_category[category_name] = TEAM_CHANNEL_SPECS
+    specs_by_category[TEAM_CATEGORIES["R6"]] += (("notes","text"),)
     specs_by_category[ZOMBOID_CATEGORY] = ZOMBOID_CHANNELS
     changes = []
     missing = []
@@ -1962,6 +1964,30 @@ async def restore_r6_notes_once():
     except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError) as error:
         log.warning("R6 notes restoration stopped: %s",error)
 
+# Apply the requested themed name to the restored channel only.
+@bot.listen("on_ready")
+async def theme_restored_r6_notes():
+    guild=bot.get_guild(LOBBY_GUILD)
+    if not guild:
+        return
+    marker=Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")/"oec-r6-notes-themed"
+    if marker.exists():
+        return
+    try:
+        channel=await guild.fetch_channel(1514379717015371836)
+        if not isinstance(channel,discord.TextChannel) or channel.guild.id!=LOBBY_GUILD or not channel.category or category_key(channel.category.name)!=TEAM_CATEGORIES["R6"] or channel_key(channel.name)!="notes":
+            raise ValueError("Restored notes channel identity or category changed.")
+        if channel.name!=CHANNEL_THEME["notes"]:
+            await channel.edit(name=CHANNEL_THEME["notes"],reason="OEC channel appearance update")
+        verified=await guild.fetch_channel(channel.id)
+        if verified.name!=CHANNEL_THEME["notes"] or verified.category_id!=channel.category_id:
+            raise ValueError("Discord did not confirm notes channel rename.")
+        marker.parent.mkdir(parents=True,exist_ok=True)
+        marker.write_text(str(channel.id),encoding="utf-8")
+        log.info("R6 notes themed name verified: %s (%s)",verified.name,verified.id)
+    except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError) as error:
+        log.warning("R6 notes appearance update stopped: %s",error)
+
 from server_backups import register_backups
 
 backup_layout = dict(LAYOUT)
@@ -1974,6 +2000,7 @@ backup_layout[LOBBY_CATEGORY] += ((LOBBY_TRIGGER, "voice"), (LOBBY_CONTROLS, "te
 backup_layout[LOBBY_CATEGORY] += tuple((game["channel"], "text") for game in PATCH_GAMES.values())
 for label, category_name in TEAM_CATEGORIES.items():
     backup_layout[category_name] = TEAM_CHANNEL_SPECS
+backup_layout[TEAM_CATEGORIES["R6"]] += (("notes","text"),)
 backup_layout[ZOMBOID_CATEGORY] = ZOMBOID_CHANNELS
 register_backups(bot, LOBBY_GUILD, category_key, channel_key, backup_layout)
 
