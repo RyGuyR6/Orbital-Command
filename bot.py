@@ -1887,6 +1887,80 @@ async def apply_zomboid_order_once():
     except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError):
         log.exception("Project Zomboid category move failed; no channel permissions changed")
 
+# Restore the original archived R6 notes channel, retaining its ID and history.
+r6_notes_restore_lock=asyncio.Lock()
+r6_notes_restore_attempted=False
+
+def notes_name_key(name):
+    return re.sub(r"[^a-z0-9]+","-",name.casefold()).strip("-")
+
+async def restore_r6_notes_channel(guild):
+    async with r6_notes_restore_lock:
+        if not guild.me or not guild.me.guild_permissions.manage_channels:
+            raise ValueError("Bot needs Manage Channels.")
+        raw=await guild._state.http.get_all_guild_channels(guild.id)
+        inventory=raw_team_channel_inventory(raw)
+        cats=[row for row in inventory if row[2]==4 and category_key(row[3])==TEAM_CATEGORIES["R6"]]
+        if len(cats)!=1:
+            raise ValueError("Expected exactly one R6 Division category.")
+        destination=cats[0]
+        archive_ids={row[0] for row in inventory if row[2]==4 and "archive" in row[3].casefold() and "support" not in row[3].casefold() and "ticket" not in row[3].casefold()}
+        aliases={"r6-notes","r6-team-notes","siege-notes","rainbow-six-notes","rainbow-six-siege-notes","notes","team-notes"}
+        candidates=[row for row in inventory if row[2]==0 and row[1] in archive_ids and notes_name_key(row[3]) in aliases]
+        active=[row for row in inventory if row[2]==0 and row[1]==destination[0] and notes_name_key(row[3]) in aliases]
+        if active and not candidates and len(active)==1:
+            return active[0][0],active[0][3],"already present"
+        if len(candidates)!=1 or active:
+            related=[f"{row[3]} ({row[0]})" for row in inventory if row[2]==0 and row[1] in archive_ids|{destination[0]} and "note" in notes_name_key(row[3]) and "patch" not in notes_name_key(row[3])]
+            raise ValueError("Could not uniquely identify the original R6 notes channel. Matching inventory: "+(", ".join(related) or "none"))
+        record=candidates[0]
+        role_matches=[r for r in guild.roles if r.name=="R6 Team"]
+        if len(role_matches)!=1:
+            raise ValueError("Expected one R6 Team role.")
+        role=role_matches[0]
+        category=await guild.fetch_channel(destination[0])
+        channel=await guild.fetch_channel(record[0])
+        if not isinstance(category,discord.CategoryChannel) or not isinstance(channel,discord.TextChannel) or channel.category_id!=record[1]:
+            raise ValueError("Channel or category changed during verification.")
+        if category.permissions_for(guild.default_role).view_channel or not category.permissions_for(role).view_channel:
+            raise ValueError("R6 category permissions are not private to the R6 team.")
+        for other in guild.roles:
+            if other==role or other.is_default() or other.permissions.administrator or other.is_bot_managed():
+                continue
+            if category.permissions_for(other).view_channel:
+                raise ValueError("Unexpected role visibility on the R6 category: "+other.name)
+        for member in guild.members:
+            if member.bot or member.guild_permissions.administrator or role in member.roles:
+                continue
+            if category.permissions_for(member).view_channel:
+                raise ValueError("Unexpected member visibility on the R6 category.")
+        # Move in place and synchronize with the verified R6 category overwrites.
+        await channel.edit(category=category,sync_permissions=True,reason="Restore original R6 notes channel with message history")
+        updated=await guild.fetch_channel(record[0])
+        if updated.category_id!=category.id or not updated.permissions_synced or updated.permissions_for(guild.default_role).view_channel or not updated.permissions_for(role).view_channel:
+            raise ValueError("Discord did not verify the move and access; review the original channel manually.")
+        return updated.id,updated.name,"moved"
+
+@bot.listen("on_ready")
+async def restore_r6_notes_once():
+    global r6_notes_restore_attempted
+    if r6_notes_restore_attempted:
+        return
+    r6_notes_restore_attempted=True
+    guild=bot.get_guild(LOBBY_GUILD)
+    if not guild:
+        return
+    marker=Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data")/"oec-r6-notes-restored"
+    if marker.exists():
+        return
+    try:
+        channel_id,name,status=await restore_r6_notes_channel(guild)
+        marker.parent.mkdir(parents=True,exist_ok=True)
+        marker.write_text(str(channel_id),encoding="utf-8")
+        log.info("R6 notes restoration verified: %s (%s) %s; original history retained",name,channel_id,status)
+    except (discord.HTTPException,discord.InvalidData,ValueError,OSError,AttributeError,TypeError,KeyError) as error:
+        log.warning("R6 notes restoration stopped: %s",error)
+
 from server_backups import register_backups
 
 backup_layout = dict(LAYOUT)
