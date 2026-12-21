@@ -1906,13 +1906,14 @@ async def restore_r6_notes_channel(guild):
         destination=cats[0]
         archive_ids={row[0] for row in inventory if row[2]==4 and "archive" in row[3].casefold() and "support" not in row[3].casefold() and "ticket" not in row[3].casefold()}
         aliases={"r6-notes","r6-team-notes","siege-notes","rainbow-six-notes","rainbow-six-siege-notes","notes","team-notes"}
-        candidates=[row for row in inventory if row[2]==0 and row[1] in archive_ids and notes_name_key(row[3]) in aliases]
-        active=[row for row in inventory if row[2]==0 and row[1]==destination[0] and notes_name_key(row[3]) in aliases]
+        # Administrator specifically confirmed archived notes channel 1.
+        confirmed_id=1514379717015371836
+        candidates=[row for row in inventory if row[0]==confirmed_id and row[2]==0 and row[1] in archive_ids and notes_name_key(row[3]) in aliases]
+        active=[row for row in inventory if row[0]==confirmed_id and row[2]==0 and row[1]==destination[0]]
         if active and not candidates and len(active)==1:
             return active[0][0],active[0][3],"already present"
-        if len(candidates)!=1 or active:
-            related=[f"{row[3]} ({row[0]})" for row in inventory if row[2]==0 and row[1] in archive_ids|{destination[0]} and "note" in notes_name_key(row[3]) and "patch" not in notes_name_key(row[3])]
-            raise ValueError("Could not uniquely identify the original R6 notes channel. Matching inventory: "+(", ".join(related) or "none"))
+        if len(candidates)!=1:
+            raise ValueError("Confirmed notes channel 1 is no longer in a legacy archive.")
         record=candidates[0]
         role_matches=[r for r in guild.roles if r.name=="R6 Team"]
         if len(role_matches)!=1:
